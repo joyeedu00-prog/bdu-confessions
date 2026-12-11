@@ -3,12 +3,14 @@ import json
 import html
 import time
 import uuid
+from contextlib import contextmanager
 from threading import Thread
 from flask import Flask
 import telebot
 from telebot import types
 import psycopg2
 from psycopg2.extras import RealDictCursor
+from psycopg2.pool import ThreadedConnectionPool
 
 # ---------------- CONFIGURATION ----------------
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "8709978309:AAFtKXysfYUT5JNI7Swi0l3ChZVFTcEIfmQ")
@@ -16,10 +18,14 @@ ADMIN_GROUP_ID = int(os.environ.get("ADMIN_GROUP_ID", "-1004308348205"))
 CHANNEL_ID = os.environ.get("CHANNEL_ID", "@bduconfession00")
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "bdu_new_confessions_bot")
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
+COMMENTS_PER_PAGE = 10
 # ------------------------------------------------
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is missing!")
+
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL environment variable is missing!")
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
@@ -41,15 +47,37 @@ def keep_alive():
 
 keep_alive()
 
-# --- POSTGRESQL DATABASE HELPERS ---
-def get_db():
+# --- POSTGRESQL CONNECTION POOL & HELPERS ---
+db_pool = None
+
+def init_pool():
+    global db_pool
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL environment variable is missing!")
-    return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+    if db_pool is None:
+        db_pool = ThreadedConnectionPool(
+            minconn=1,
+            maxconn=10,
+            dsn=DATABASE_URL,
+            cursor_factory=RealDictCursor
+        )
+
+@contextmanager
+def get_db():
+    if db_pool is None:
+        init_pool()
+    conn = db_pool.getconn()
+    try:
+        yield conn
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        db_pool.putconn(conn)
 
 def init_db():
-    conn = get_db()
-    try:
+    init_pool()
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
@@ -102,6 +130,10 @@ def init_db():
                         disliked_by JSONB NOT NULL DEFAULT '[]'::jsonb
                     );
                 """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_confession_comments_num_id
+                    ON confession_comments (confession_num, id);
+                """)
 
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS confession_users (
@@ -121,23 +153,17 @@ def init_db():
                         created_at TEXT
                     );
                 """)
-        print("[DB] PostgreSQL tables ready!", flush=True)
-    finally:
-        conn.close()
+        print("[DB] PostgreSQL pool and tables ready!", flush=True)
 
 def get_current_counter():
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT next_num FROM confession_meta WHERE id = 1;")
             row = cur.fetchone()
             return int(row["next_num"]) if row else 197
-    finally:
-        conn.close()
 
 def save_counter(num):
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
@@ -145,12 +171,9 @@ def save_counter(num):
                     VALUES (1, %s)
                     ON CONFLICT (id) DO UPDATE SET next_num = EXCLUDED.next_num;
                 """, (int(num),))
-    finally:
-        conn.close()
 
 def save_pending_confession(submission_id, author_id, body, tags):
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
@@ -161,30 +184,21 @@ def save_pending_confession(submission_id, author_id, body, tags):
                         body = EXCLUDED.body,
                         tags = EXCLUDED.tags;
                 """, (str(submission_id), str(author_id), body, tags))
-    finally:
-        conn.close()
 
 def get_pending_confession(submission_id):
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM pending_confessions WHERE submission_id = %s;", (str(submission_id),))
             return cur.fetchone()
-    finally:
-        conn.close()
 
 def delete_pending_confession(submission_id):
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM pending_confessions WHERE submission_id = %s;", (str(submission_id),))
-    finally:
-        conn.close()
 
 def get_post_info(c_num):
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM confession_posts WHERE confession_num = %s;", (str(c_num),))
             row = cur.fetchone()
@@ -196,12 +210,9 @@ def get_post_info(c_num):
                 "tags": row["tags"] or "",
                 "author_id": str(row["author_id"] or "")
             }
-    finally:
-        conn.close()
 
 def save_post_info(c_num, msg_id, text, tags, author_id):
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
@@ -213,12 +224,9 @@ def save_post_info(c_num, msg_id, text, tags, author_id):
                         tags = EXCLUDED.tags,
                         author_id = EXCLUDED.author_id;
                 """, (str(c_num), int(msg_id), text, tags, str(author_id)))
-    finally:
-        conn.close()
 
 def get_comments_for_confession(c_num):
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT * FROM confession_comments
@@ -226,13 +234,38 @@ def get_comments_for_confession(c_num):
                 ORDER BY id ASC;
             """, (str(c_num),))
             return cur.fetchall()
-    finally:
-        conn.close()
+
+def get_comments_page(c_num, page=0, per_page=COMMENTS_PER_PAGE):
+    safe_page = max(0, int(page))
+    offset = safe_page * per_page
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT COUNT(*) AS total
+                FROM confession_comments
+                WHERE confession_num = %s;
+            """, (str(c_num),))
+            total = int((cur.fetchone() or {}).get("total") or 0)
+
+            cur.execute("""
+                SELECT *
+                FROM confession_comments
+                WHERE confession_num = %s
+                ORDER BY id ASC
+                LIMIT %s OFFSET %s;
+            """, (str(c_num), int(per_page), int(offset)))
+            rows = cur.fetchall()
+    return rows, total
+
+def get_comment_by_id(comment_id):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM confession_comments WHERE id = %s;", (int(comment_id),))
+            return cur.fetchone()
 
 def add_comment_to_db(c_num, comment_dict):
     sender_str = str(comment_dict.get("sender_id") or "").strip()
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
@@ -250,15 +283,12 @@ def add_comment_to_db(c_num, comment_dict):
                     json.dumps([]),
                     json.dumps([])
                 ))
-    finally:
-        conn.close()
 
 def recalculate_user_aura(target_uid):
     if not target_uid:
         return 0
     s_uid = str(target_uid).strip()
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
@@ -280,12 +310,9 @@ def recalculate_user_aura(target_uid):
                     ON CONFLICT (user_id) DO UPDATE SET aura = EXCLUDED.aura;
                 """, (s_uid, net_aura))
                 return net_aura
-    finally:
-        conn.close()
 
 def update_comment_votes(comment_db_id, liked_by, disliked_by, comment_author_id):
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
@@ -293,16 +320,13 @@ def update_comment_votes(comment_db_id, liked_by, disliked_by, comment_author_id
                     SET liked_by = %s::jsonb, disliked_by = %s::jsonb
                     WHERE id = %s;
                 """, (json.dumps(liked_by), json.dumps(disliked_by), int(comment_db_id)))
-    finally:
-        conn.close()
 
     if comment_author_id:
         recalculate_user_aura(comment_author_id)
 
 def get_user_profile(uid):
     s_uid = str(uid).strip()
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT * FROM confession_users WHERE user_id = %s;", (s_uid,))
@@ -319,8 +343,6 @@ def get_user_profile(uid):
                         cur.execute("SELECT * FROM confession_users WHERE user_id = %s;", (s_uid,))
                         row = cur.fetchone()
                 return dict(row) if row else {"user_id": s_uid, "nickname": None, "bio": "No bio set", "aura": 0}
-    finally:
-        conn.close()
 
 def update_user_profile(uid, nickname=None, bio=None):
     s_uid = str(uid).strip()
@@ -329,8 +351,7 @@ def update_user_profile(uid, nickname=None, bio=None):
     new_bio = bio if bio is not None else (existing.get("bio") or "No bio set")
     current_aura = int(existing.get("aura") or 0)
 
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
@@ -340,15 +361,12 @@ def update_user_profile(uid, nickname=None, bio=None):
                         nickname = EXCLUDED.nickname,
                         bio = EXCLUDED.bio;
                 """, (s_uid, new_nick, new_bio, current_aura))
-    finally:
-        conn.close()
 
     return get_user_profile(s_uid)
 
 def create_or_get_ticket(uid):
     s_uid = str(uid).strip()
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
@@ -366,21 +384,15 @@ def create_or_get_ticket(uid):
                     VALUES (%s, %s, 'open', NULL, %s);
                 """, (ticket_id, s_uid, time.strftime("%Y-%m-%d %H:%M:%S")))
                 return ticket_id
-    finally:
-        conn.close()
 
 def get_ticket(ticket_id):
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM support_tickets WHERE ticket_id = %s;", (str(ticket_id),))
             return cur.fetchone()
-    finally:
-        conn.close()
 
 def set_ticket_active_admin(ticket_id, admin_id):
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
@@ -388,12 +400,9 @@ def set_ticket_active_admin(ticket_id, admin_id):
                     SET active_admin_id = %s, status = 'open'
                     WHERE ticket_id = %s;
                 """, (str(admin_id), str(ticket_id)))
-    finally:
-        conn.close()
 
 def clear_ticket_active_admin(ticket_id):
-    conn = get_db()
-    try:
+    with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
@@ -401,8 +410,6 @@ def clear_ticket_active_admin(ticket_id):
                     SET active_admin_id = NULL
                     WHERE ticket_id = %s;
                 """, (str(ticket_id),))
-    finally:
-        conn.close()
 
 init_db()
 
@@ -493,12 +500,12 @@ def confession_hub_markup(c_num, count):
     markup.add(b_add, b_browse)
     return markup
 
-def comment_action_markup(c_num, c_idx, likes, dislikes):
+def comment_action_markup(c_num, comment_id, likes, dislikes):
     markup = types.InlineKeyboardMarkup(row_width=3)
     markup.row(
-        types.InlineKeyboardButton(f"👍🏼 {likes}", callback_data=f"like_{c_num}_{c_idx}"),
-        types.InlineKeyboardButton(f"👎🏼 {dislikes}", callback_data=f"dislike_{c_num}_{c_idx}"),
-        types.InlineKeyboardButton("Reply", callback_data=f"rep_{c_num}_{c_idx}")
+        types.InlineKeyboardButton(f"👍🏼 {likes}", callback_data=f"like_{c_num}_{comment_id}"),
+        types.InlineKeyboardButton(f"👎🏼 {dislikes}", callback_data=f"dislike_{c_num}_{comment_id}"),
+        types.InlineKeyboardButton("Reply", callback_data=f"rep_{c_num}_{comment_id}")
     )
     return markup
 
@@ -546,11 +553,10 @@ def show_confession_hub(chat_id, c_num):
     hub_text = "\n\n".join(parts)
     bot.send_message(chat_id, hub_text, reply_markup=confession_hub_markup(c_num, count), parse_mode="HTML")
 
-def display_browse_comments(chat_id, c_num):
+def display_browse_comments(chat_id, c_num, page=0):
     post_info = get_post_info(c_num)
     confession_author_id = str(post_info.get("author_id") or "").strip()
-    comments_list = get_comments_for_confession(c_num)
-    total = len(comments_list)
+    page_comments, total = get_comments_page(c_num, page=page, per_page=COMMENTS_PER_PAGE)
 
     if total == 0:
         markup = types.InlineKeyboardMarkup()
@@ -563,7 +569,14 @@ def display_browse_comments(chat_id, c_num):
         )
         return
 
-    for idx, c in enumerate(comments_list):
+    total_pages = max(1, (total + COMMENTS_PER_PAGE - 1) // COMMENTS_PER_PAGE)
+    safe_page = min(max(0, int(page)), total_pages - 1)
+    if safe_page != page:
+        page_comments, total = get_comments_page(c_num, page=safe_page, per_page=COMMENTS_PER_PAGE)
+
+    profile_cache = {}
+    for c in page_comments:
+        comment_id = int(c["id"])
         c_text = c.get("c_text", "")
         c_type = c.get("c_type", "text")
         c_sender_id = str(c.get("sender_id") or "").strip()
@@ -571,7 +584,7 @@ def display_browse_comments(chat_id, c_num):
         disliked_by = c.get("disliked_by") or []
         c_likes = len(liked_by)
         c_dislikes = len(disliked_by)
-        c_reply_to = c.get("reply_to")
+        c_reply_to_id = c.get("reply_to")
         c_file_id = c.get("file_id")
 
         display_name = "Anonymous"
@@ -579,7 +592,9 @@ def display_browse_comments(chat_id, c_num):
         link_url = ""
 
         if c_sender_id:
-            author_prof = get_user_profile(c_sender_id)
+            if c_sender_id not in profile_cache:
+                profile_cache[c_sender_id] = get_user_profile(c_sender_id)
+            author_prof = profile_cache[c_sender_id]
             nick = (author_prof.get("nickname") or "").strip()
             if confession_author_id and c_sender_id == confession_author_id:
                 display_name = "⚜️ Confession Author"
@@ -593,11 +608,12 @@ def display_browse_comments(chat_id, c_num):
         user_info = f"👤 {user_link}    ⚡ {aura_count} Aura"
 
         reply_quote = ""
-        if c_reply_to is not None and isinstance(c_reply_to, int) and 0 <= c_reply_to < len(comments_list):
-            ref_c = comments_list[c_reply_to]
-            ref_snippet = ref_c.get("c_text", "Media")
-            clean_snippet = html.escape(str(ref_snippet)[:100])
-            reply_quote = f"<blockquote>💬 {clean_snippet}</blockquote>\n"
+        if c_reply_to_id is not None:
+            ref_c = get_comment_by_id(c_reply_to_id)
+            if ref_c:
+                ref_snippet = ref_c.get("c_text", "Media")
+                clean_snippet = html.escape(str(ref_snippet)[:100])
+                reply_quote = f"<blockquote>💬 {clean_snippet}</blockquote>\n"
 
         try:
             if c_type == "sticker" and c_file_id:
@@ -606,7 +622,7 @@ def display_browse_comments(chat_id, c_num):
                 bot.send_sticker(chat_id, c_file_id)
                 bot.send_message(
                     chat_id, user_info,
-                    reply_markup=comment_action_markup(c_num, idx, c_likes, c_dislikes),
+                    reply_markup=comment_action_markup(c_num, comment_id, c_likes, c_dislikes),
                     parse_mode="HTML", disable_web_page_preview=True
                 )
             elif c_type == "animation" and c_file_id:
@@ -615,7 +631,7 @@ def display_browse_comments(chat_id, c_num):
                 bot.send_animation(chat_id, c_file_id)
                 bot.send_message(
                     chat_id, user_info,
-                    reply_markup=comment_action_markup(c_num, idx, c_likes, c_dislikes),
+                    reply_markup=comment_action_markup(c_num, comment_id, c_likes, c_dislikes),
                     parse_mode="HTML", disable_web_page_preview=True
                 )
             else:
@@ -623,15 +639,30 @@ def display_browse_comments(chat_id, c_num):
                 body_message = f"{reply_quote}💬 {clean_text}\n\n{user_info}"
                 bot.send_message(
                     chat_id, body_message,
-                    reply_markup=comment_action_markup(c_num, idx, c_likes, c_dislikes),
+                    reply_markup=comment_action_markup(c_num, comment_id, c_likes, c_dislikes),
                     parse_mode="HTML", disable_web_page_preview=True
                 )
         except Exception as e:
             print(f"[Error rendering comment]: {e}", flush=True)
 
-    bottom_markup = types.InlineKeyboardMarkup()
+    start_num = safe_page * COMMENTS_PER_PAGE + 1
+    end_num = start_num + len(page_comments) - 1
+    bottom_markup = types.InlineKeyboardMarkup(row_width=2)
+    nav_buttons = []
+    if safe_page > 0:
+        nav_buttons.append(types.InlineKeyboardButton("⬅️ Prev", callback_data=f"cpage_{c_num}_{safe_page - 1}"))
+    if safe_page < total_pages - 1:
+        nav_buttons.append(types.InlineKeyboardButton("Next ➡️", callback_data=f"cpage_{c_num}_{safe_page + 1}"))
+    if nav_buttons:
+        bottom_markup.row(*nav_buttons)
     bottom_markup.add(types.InlineKeyboardButton("➕ Add Your Comment", callback_data=f"hub_add_{c_num}"))
-    bot.send_message(chat_id, f"Displaying {total} comment(s).", reply_markup=bottom_markup, parse_mode="HTML")
+
+    bot.send_message(
+        chat_id,
+        f"Showing {start_num}–{end_num} of {total} comment(s) (Page {safe_page + 1}/{total_pages}).",
+        reply_markup=bottom_markup,
+        parse_mode="HTML"
+    )
 
 # ---------- START COMMAND & DEEP LINKING ----------
 @bot.message_handler(commands=['start'])
@@ -1084,7 +1115,12 @@ def handle_callbacks(call):
 
     elif data.startswith("hub_browse_"):
         c_num = data.replace("hub_browse_", "")
-        display_browse_comments(chat_id, c_num)
+        display_browse_comments(chat_id, c_num, page=0)
+        bot.answer_callback_query(call.id)
+
+    elif data.startswith("cpage_"):
+        _, c_num, page_str = data.split("_", 2)
+        display_browse_comments(chat_id, c_num, page=int(page_str))
         bot.answer_callback_query(call.id)
 
     elif data == "btn_edit":
@@ -1210,12 +1246,11 @@ def handle_callbacks(call):
         )
 
     elif data.startswith("like_") or data.startswith("dislike_"):
-        action, c_num, idx_str = data.split("_")
-        idx = int(idx_str)
-        comments_list = get_comments_for_confession(c_num)
+        action, c_num, comment_id_str = data.split("_", 2)
+        comment_id = int(comment_id_str)
+        target_c = get_comment_by_id(comment_id)
 
-        if 0 <= idx < len(comments_list):
-            target_c = comments_list[idx]
+        if target_c and str(target_c.get("confession_num")) == str(c_num):
             liked_by = list(target_c.get("liked_by") or [])
             disliked_by = list(target_c.get("disliked_by") or [])
             comment_author_id = target_c.get("sender_id")
@@ -1237,27 +1272,29 @@ def handle_callbacks(call):
                 disliked_by.append(uid)
                 bot.answer_callback_query(call.id, "Disliked! 👎🏼")
 
-            update_comment_votes(target_c["id"], liked_by, disliked_by, comment_author_id)
+            update_comment_votes(comment_id, liked_by, disliked_by, comment_author_id)
 
             try:
                 bot.edit_message_reply_markup(
                     chat_id=chat_id, message_id=call.message.message_id,
-                    reply_markup=comment_action_markup(c_num, idx, len(liked_by), len(disliked_by))
+                    reply_markup=comment_action_markup(c_num, comment_id, len(liked_by), len(disliked_by))
                 )
             except Exception:
                 pass
+        else:
+            bot.answer_callback_query(call.id, "Comment no longer exists.", show_alert=True)
 
     elif data.startswith("rep_"):
-        _, c_num, idx_str = data.split("_")
-        idx = int(idx_str)
+        _, c_num, comment_id_str = data.split("_", 2)
+        comment_id = int(comment_id_str)
         user["state"] = "WAITING_COMMENT"
         user["target_confession"] = str(c_num)
-        user["reply_to_idx"] = idx
+        user["reply_to_idx"] = comment_id
 
-        comments_list = get_comments_for_confession(c_num)
+        ref_c = get_comment_by_id(comment_id)
         preview_ref = ""
-        if 0 <= idx < len(comments_list):
-            snippet = comments_list[idx].get("c_text", "Media")
+        if ref_c:
+            snippet = ref_c.get("c_text", "Media")
             preview_ref = f"to: <i>\"{html.escape(str(snippet)[:35])}\"</i>"
 
         bot.send_message(
