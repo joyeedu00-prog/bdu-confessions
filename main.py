@@ -11,7 +11,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 
 # ---------------- CONFIGURATION ----------------
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8709978309:AAFCLU4xWzEC8YsBw9e18xbg3MewAqkn7rg")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8709978309:AAFtKXysfYUT5JNI7Swi0l3ChZVFTcEIfmQ")
 ADMIN_GROUP_ID = int(os.environ.get("ADMIN_GROUP_ID", "-1004308348205"))
 CHANNEL_ID = os.environ.get("CHANNEL_ID", "@bduconfession00")
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "bdu_new_confessions_bot")
@@ -60,7 +60,7 @@ def init_db():
                 """)
                 cur.execute("""
                     INSERT INTO confession_meta (id, next_num)
-                    VALUES (1, 210)
+                    VALUES (1, 221)
                     ON CONFLICT (id) DO NOTHING;
                 """)
 
