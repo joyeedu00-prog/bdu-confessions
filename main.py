@@ -1245,7 +1245,7 @@ def handle_callbacks(call):
             chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="HTML"
         )
 
-    elif data.startswith("like_") or data.startswith("dislike_"):
+       elif data.startswith("like_") or data.startswith("dislike_"):
         action, c_num, comment_id_str = data.split("_", 2)
         comment_id = int(comment_id_str)
         target_c = get_comment_by_id(comment_id)
@@ -1255,7 +1255,7 @@ def handle_callbacks(call):
             disliked_by = list(target_c.get("disliked_by") or [])
             comment_author_id = target_c.get("sender_id")
 
-                        if action == "like":
+            if action == "like":
                 if uid in liked_by:
                     liked_by.remove(uid)
                     bot.answer_callback_query(call.id, "Like removed.")
@@ -1274,7 +1274,6 @@ def handle_callbacks(call):
                     disliked_by.append(uid)
                     bot.answer_callback_query(call.id, "Disliked! 👎🏼")
 
-
             update_comment_votes(comment_id, liked_by, disliked_by, comment_author_id)
 
             try:
@@ -1284,6 +1283,9 @@ def handle_callbacks(call):
                 )
             except Exception:
                 pass
+        else:
+            bot.answer_callback_query(call.id, "Comment no longer exists.", show_alert=True)
+
         else:
             bot.answer_callback_query(call.id, "Comment no longer exists.", show_alert=True)
 
