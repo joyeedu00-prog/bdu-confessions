@@ -1245,7 +1245,7 @@ def handle_callbacks(call):
             chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="HTML"
         )
 
-       elif data.startswith("like_") or data.startswith("dislike_"):
+          elif data.startswith("like_") or data.startswith("dislike_"):
         action, c_num, comment_id_str = data.split("_", 2)
         comment_id = int(comment_id_str)
         target_c = get_comment_by_id(comment_id)
@@ -1283,9 +1283,6 @@ def handle_callbacks(call):
                 )
             except Exception:
                 pass
-        else:
-            bot.answer_callback_query(call.id, "Comment no longer exists.", show_alert=True)
-
         else:
             bot.answer_callback_query(call.id, "Comment no longer exists.", show_alert=True)
 
