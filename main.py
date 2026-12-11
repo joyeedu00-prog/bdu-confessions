@@ -1255,22 +1255,25 @@ def handle_callbacks(call):
             disliked_by = list(target_c.get("disliked_by") or [])
             comment_author_id = target_c.get("sender_id")
 
-            if action == "like":
-                if uid in liked_by:
-                    bot.answer_callback_query(call.id, "You already liked this comment.")
-                    return
-                if uid in disliked_by:
-                    disliked_by.remove(uid)
-                liked_by.append(uid)
-                bot.answer_callback_query(call.id, "Liked! 👍🏼")
-            else:
-                if uid in disliked_by:
-                    bot.answer_callback_query(call.id, "You already disliked this comment.")
-                    return
+                        if action == "like":
                 if uid in liked_by:
                     liked_by.remove(uid)
-                disliked_by.append(uid)
-                bot.answer_callback_query(call.id, "Disliked! 👎🏼")
+                    bot.answer_callback_query(call.id, "Like removed.")
+                else:
+                    if uid in disliked_by:
+                        disliked_by.remove(uid)
+                    liked_by.append(uid)
+                    bot.answer_callback_query(call.id, "Liked! 👍🏼")
+            else:
+                if uid in disliked_by:
+                    disliked_by.remove(uid)
+                    bot.answer_callback_query(call.id, "Dislike removed.")
+                else:
+                    if uid in liked_by:
+                        liked_by.remove(uid)
+                    disliked_by.append(uid)
+                    bot.answer_callback_query(call.id, "Disliked! 👎🏼")
+
 
             update_comment_votes(comment_id, liked_by, disliked_by, comment_author_id)
 
