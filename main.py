@@ -164,26 +164,24 @@ def get_current_counter():
 
 def save_counter(num):
     with get_db() as conn:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    INSERT INTO confession_meta (id, next_num)
-                    VALUES (1, %s)
-                    ON CONFLICT (id) DO UPDATE SET next_num = EXCLUDED.next_num;
-                """, (int(num),))
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO confession_meta (id, next_num)
+                VALUES (1, %s)
+                ON CONFLICT (id) DO UPDATE SET next_num = EXCLUDED.next_num;
+            """, (int(num),))
 
 def save_pending_confession(submission_id, author_id, body, tags):
     with get_db() as conn:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    INSERT INTO pending_confessions (submission_id, author_id, body, tags)
-                    VALUES (%s, %s, %s, %s)
-                    ON CONFLICT (submission_id) DO UPDATE SET
-                        author_id = EXCLUDED.author_id,
-                        body = EXCLUDED.body,
-                        tags = EXCLUDED.tags;
-                """, (str(submission_id), str(author_id), body, tags))
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO pending_confessions (submission_id, author_id, body, tags)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (submission_id) DO UPDATE SET
+                    author_id = EXCLUDED.author_id,
+                    body = EXCLUDED.body,
+                    tags = EXCLUDED.tags;
+            """, (str(submission_id), str(author_id), body, tags))
 
 def get_pending_confession(submission_id):
     with get_db() as conn:
@@ -193,9 +191,8 @@ def get_pending_confession(submission_id):
 
 def delete_pending_confession(submission_id):
     with get_db() as conn:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM pending_confessions WHERE submission_id = %s;", (str(submission_id),))
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM pending_confessions WHERE submission_id = %s;", (str(submission_id),))
 
 def get_post_info(c_num):
     with get_db() as conn:
@@ -213,17 +210,16 @@ def get_post_info(c_num):
 
 def save_post_info(c_num, msg_id, text, tags, author_id):
     with get_db() as conn:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    INSERT INTO confession_posts (confession_num, msg_id, body, tags, author_id)
-                    VALUES (%s, %s, %s, %s, %s)
-                    ON CONFLICT (confession_num) DO UPDATE SET
-                        msg_id = EXCLUDED.msg_id,
-                        body = EXCLUDED.body,
-                        tags = EXCLUDED.tags,
-                        author_id = EXCLUDED.author_id;
-                """, (str(c_num), int(msg_id), text, tags, str(author_id)))
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO confession_posts (confession_num, msg_id, body, tags, author_id)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (confession_num) DO UPDATE SET
+                    msg_id = EXCLUDED.msg_id,
+                    body = EXCLUDED.body,
+                    tags = EXCLUDED.tags,
+                    author_id = EXCLUDED.author_id;
+            """, (str(c_num), int(msg_id), text, tags, str(author_id)))
 
 def get_comments_for_confession(c_num):
     with get_db() as conn:
@@ -1251,26 +1247,29 @@ def handle_callbacks(call):
         target_c = get_comment_by_id(comment_id)
 
         if target_c and str(target_c.get("confession_num")) == str(c_num):
-            liked_by = list(target_c.get("liked_by") or [])
-            disliked_by = list(target_c.get("disliked_by") or [])
+            uid_str = str(uid)
+            liked_by = [str(x) for x in (target_c.get("liked_by") or [])]
+            disliked_by = [str(x) for x in (target_c.get("disliked_by") or [])]
             comment_author_id = target_c.get("sender_id")
 
             if action == "like":
-                if uid in liked_by:
-                    bot.answer_callback_query(call.id, "You already liked this comment.")
-                    return
-                if uid in disliked_by:
-                    disliked_by.remove(uid)
-                liked_by.append(uid)
-                bot.answer_callback_query(call.id, "Liked! 👍🏼")
+                if uid_str in liked_by:
+                    liked_by.remove(uid_str)
+                    bot.answer_callback_query(call.id, "Like removed.")
+                else:
+                    if uid_str in disliked_by:
+                        disliked_by.remove(uid_str)
+                    liked_by.append(uid_str)
+                    bot.answer_callback_query(call.id, "Liked! 👍🏼")
             else:
-                if uid in disliked_by:
-                    bot.answer_callback_query(call.id, "You already disliked this comment.")
-                    return
-                if uid in liked_by:
-                    liked_by.remove(uid)
-                disliked_by.append(uid)
-                bot.answer_callback_query(call.id, "Disliked! 👎🏼")
+                if uid_str in disliked_by:
+                    disliked_by.remove(uid_str)
+                    bot.answer_callback_query(call.id, "Dislike removed.")
+                else:
+                    if uid_str in liked_by:
+                        liked_by.remove(uid_str)
+                    disliked_by.append(uid_str)
+                    bot.answer_callback_query(call.id, "Disliked! 👎🏼")
 
             update_comment_votes(comment_id, liked_by, disliked_by, comment_author_id)
 
