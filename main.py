@@ -164,24 +164,41 @@ def get_current_counter():
 
 def save_counter(num):
     with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO confession_meta (id, next_num)
-                VALUES (1, %s)
-                ON CONFLICT (id) DO UPDATE SET next_num = EXCLUDED.next_num;
-            """, (int(num),))
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO confession_meta (id, next_num)
+                    VALUES (1, %s)
+                    ON CONFLICT (id) DO UPDATE SET next_num = EXCLUDED.next_num;
+                """, (int(num),))
+
+def claim_next_confession_num():
+    with get_db() as conn:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE confession_meta
+                    SET next_num = next_num + 1
+                    WHERE id = 1
+                    RETURNING next_num - 1 AS assigned_num;
+                """)
+                row = cur.fetchone()
+                if not row:
+                    raise RuntimeError("confession_meta row id=1 is missing")
+                return int(row["assigned_num"])
 
 def save_pending_confession(submission_id, author_id, body, tags):
     with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO pending_confessions (submission_id, author_id, body, tags)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (submission_id) DO UPDATE SET
-                    author_id = EXCLUDED.author_id,
-                    body = EXCLUDED.body,
-                    tags = EXCLUDED.tags;
-            """, (str(submission_id), str(author_id), body, tags))
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO pending_confessions (submission_id, author_id, body, tags)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (submission_id) DO UPDATE SET
+                        author_id = EXCLUDED.author_id,
+                        body = EXCLUDED.body,
+                        tags = EXCLUDED.tags;
+                """, (str(submission_id), str(author_id), body, tags))
 
 def get_pending_confession(submission_id):
     with get_db() as conn:
@@ -191,8 +208,9 @@ def get_pending_confession(submission_id):
 
 def delete_pending_confession(submission_id):
     with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM pending_confessions WHERE submission_id = %s;", (str(submission_id),))
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM pending_confessions WHERE submission_id = %s;", (str(submission_id),))
 
 def get_post_info(c_num):
     with get_db() as conn:
@@ -210,16 +228,17 @@ def get_post_info(c_num):
 
 def save_post_info(c_num, msg_id, text, tags, author_id):
     with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO confession_posts (confession_num, msg_id, body, tags, author_id)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (confession_num) DO UPDATE SET
-                    msg_id = EXCLUDED.msg_id,
-                    body = EXCLUDED.body,
-                    tags = EXCLUDED.tags,
-                    author_id = EXCLUDED.author_id;
-            """, (str(c_num), int(msg_id), text, tags, str(author_id)))
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO confession_posts (confession_num, msg_id, body, tags, author_id)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (confession_num) DO UPDATE SET
+                        msg_id = EXCLUDED.msg_id,
+                        body = EXCLUDED.body,
+                        tags = EXCLUDED.tags,
+                        author_id = EXCLUDED.author_id;
+                """, (str(c_num), int(msg_id), text, tags, str(author_id)))
 
 def get_comments_for_confession(c_num):
     with get_db() as conn:
@@ -1212,7 +1231,13 @@ def handle_callbacks(call):
                 body = raw
                 hashtags = "#other"
 
-        current_num = get_current_counter()
+        try:
+            current_num = claim_next_confession_num()
+        except Exception as e:
+            print(f"[Error] Failed to claim confession number: {e}", flush=True)
+            bot.answer_callback_query(call.id, "Database error assigning confession number.", show_alert=True)
+            return
+
         safe_body = html.escape(body)
         channel_post = f"<b>Confession #{current_num}</b>\n\n{safe_body}\n\n{hashtags}"
 
@@ -1222,9 +1247,11 @@ def handle_callbacks(call):
             parse_mode="HTML"
         )
 
-        save_post_info(current_num, channel_msg.message_id, body, hashtags, target_uid)
-        save_counter(current_num + 1)
-        delete_pending_confession(submission_id)
+        try:
+            save_post_info(current_num, channel_msg.message_id, body, hashtags, target_uid)
+            delete_pending_confession(submission_id)
+        except Exception as e:
+            print(f"[Error] Post published as #{current_num} but post metadata/cleanup failed: {e}", flush=True)
 
         if target_uid:
             try:
