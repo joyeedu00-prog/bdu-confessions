@@ -958,7 +958,7 @@ def handle_start(message):
             show_confession_hub(message.chat.id, c_num)
             return
 
-        if len(parts) > 1 and parts[1].startswith("user_"):
+    if len(parts) > 1 and parts[1].startswith("user_"):
         target_uid = parts[1].removeprefix("user_").strip()
         if not target_uid or not target_uid.isdigit():
             bot.send_message(message.chat.id, "⚠️ Invalid profile link.", parse_mode="HTML")
