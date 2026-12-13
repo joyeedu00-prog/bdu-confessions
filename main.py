@@ -3,8 +3,9 @@ import json
 import html
 import time
 import uuid
+import atexit
+from threading import Lock, Thread
 from contextlib import contextmanager
-from threading import Thread
 from flask import Flask
 import telebot
 from telebot import types
@@ -13,18 +14,27 @@ from psycopg2.pool import ThreadedConnectionPool
 
 # ---------------- CONFIGURATION ----------------
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-ADMIN_GROUP_ID = int(os.environ.get("ADMIN_GROUP_ID", "").strip())
+ADMIN_GROUP_ID_RAW = os.environ.get("ADMIN_GROUP_ID", "").strip()
 CHANNEL_ID = os.environ.get("CHANNEL_ID", "").strip()
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip().lstrip("@")
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 COMMENTS_PER_PAGE = 10
+MAX_COMMENT_LENGTH = 1000
+COMMENT_COOLDOWN_SECONDS = 5
+CONFESSION_COOLDOWN_SECONDS = 20
+DEFAULT_NEXT_CONFESSION_NUM = 231
 # ------------------------------------------------
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is missing!")
 
-if not ADMIN_GROUP_ID:
+if not ADMIN_GROUP_ID_RAW:
     raise RuntimeError("ADMIN_GROUP_ID environment variable is missing!")
+
+try:
+    ADMIN_GROUP_ID = int(ADMIN_GROUP_ID_RAW)
+except ValueError as exc:
+    raise RuntimeError("ADMIN_GROUP_ID must be a valid integer!") from exc
 
 if not CHANNEL_ID:
     raise RuntimeError("CHANNEL_ID environment variable is missing!")
@@ -39,37 +49,60 @@ if not DATABASE_URL:
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
 # --- MINI WEB SERVER (Keeps Render Free Tier Awake) ---
-web_app = Flask('')
+web_app = Flask("")
 
-@web_app.route('/')
+
+@web_app.route("/")
 def health_check():
     return "BDU Confessions Engine 24/7 is Live & Healthy!", 200
+
 
 def run_web():
     port = int(os.environ.get("PORT", 8080))
     web_app.run(host="0.0.0.0", port=port, threaded=True)
+
 
 def keep_alive():
     server_thread = Thread(target=run_web)
     server_thread.daemon = True
     server_thread.start()
 
+
 keep_alive()
 
 # --- POSTGRESQL CONNECTION POOL & HELPERS ---
 db_pool = None
+pool_lock = Lock()
+
 
 def init_pool():
     global db_pool
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL environment variable is missing!")
-    if db_pool is None:
-        db_pool = ThreadedConnectionPool(
-            minconn=1,
-            maxconn=10,
-            dsn=DATABASE_URL,
-            cursor_factory=RealDictCursor
-        )
+    with pool_lock:
+        if db_pool is None:
+            db_pool = ThreadedConnectionPool(
+                minconn=1,
+                maxconn=10,
+                dsn=DATABASE_URL,
+                cursor_factory=RealDictCursor,
+            )
+
+
+def close_pool():
+    global db_pool
+    with pool_lock:
+        if db_pool is not None:
+            try:
+                db_pool.closeall()
+            except Exception as e:
+                print(f"[DB] Error closing connection pool: {e}", flush=True)
+            finally:
+                db_pool = None
+
+
+atexit.register(close_pool)
+
 
 @contextmanager
 def get_db():
@@ -84,6 +117,7 @@ def get_db():
     finally:
         db_pool.putconn(conn)
 
+
 def init_db():
     init_pool()
     with get_db() as conn:
@@ -95,11 +129,14 @@ def init_db():
                         next_num INT NOT NULL
                     );
                 """)
-                cur.execute("""
+                cur.execute(
+                    """
                     INSERT INTO confession_meta (id, next_num)
-                    VALUES (1, 224)
+                    VALUES (1, %s)
                     ON CONFLICT (id) DO NOTHING;
-                """)
+                    """,
+                    (DEFAULT_NEXT_CONFESSION_NUM,),
+                )
 
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS confession_posts (
@@ -111,9 +148,8 @@ def init_db():
                     );
                 """)
                 cur.execute("""
-                    INSERT INTO confession_posts (confession_num, msg_id, body, tags, author_id)
-                    VALUES ('18', 32, 'Put the actual confession text here', '#Other', '')
-                    ON CONFLICT (confession_num) DO NOTHING;
+                    CREATE INDEX IF NOT EXISTS idx_confession_posts_author_id
+                    ON confession_posts (author_id);
                 """)
 
                 cur.execute("""
@@ -143,6 +179,10 @@ def init_db():
                     CREATE INDEX IF NOT EXISTS idx_confession_comments_num_id
                     ON confession_comments (confession_num, id);
                 """)
+                cur.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_confession_comments_sender_id
+                    ON confession_comments (sender_id);
+                """)
 
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS confession_users (
@@ -162,24 +202,30 @@ def init_db():
                         created_at TEXT
                     );
                 """)
-        print("[DB] PostgreSQL pool and tables ready!", flush=True)
+    print("[DB] PostgreSQL pool and tables ready!", flush=True)
+
 
 def get_current_counter():
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT next_num FROM confession_meta WHERE id = 1;")
             row = cur.fetchone()
-            return int(row["next_num"]) if row else 197
+            return int(row["next_num"]) if row else DEFAULT_NEXT_CONFESSION_NUM
+
 
 def save_counter(num):
     with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("""
+                cur.execute(
+                    """
                     INSERT INTO confession_meta (id, next_num)
                     VALUES (1, %s)
                     ON CONFLICT (id) DO UPDATE SET next_num = EXCLUDED.next_num;
-                """, (int(num),))
+                    """,
+                    (int(num),),
+                )
+
 
 def claim_next_confession_num():
     with get_db() as conn:
@@ -196,35 +242,51 @@ def claim_next_confession_num():
                     raise RuntimeError("confession_meta row id=1 is missing")
                 return int(row["assigned_num"])
 
+
 def save_pending_confession(submission_id, author_id, body, tags):
     with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("""
+                cur.execute(
+                    """
                     INSERT INTO pending_confessions (submission_id, author_id, body, tags)
                     VALUES (%s, %s, %s, %s)
                     ON CONFLICT (submission_id) DO UPDATE SET
                         author_id = EXCLUDED.author_id,
                         body = EXCLUDED.body,
                         tags = EXCLUDED.tags;
-                """, (str(submission_id), str(author_id), body, tags))
+                    """,
+                    (str(submission_id), str(author_id), body, tags),
+                )
+
 
 def get_pending_confession(submission_id):
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM pending_confessions WHERE submission_id = %s;", (str(submission_id),))
+            cur.execute(
+                "SELECT * FROM pending_confessions WHERE submission_id = %s;",
+                (str(submission_id),),
+            )
             return cur.fetchone()
+
 
 def delete_pending_confession(submission_id):
     with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("DELETE FROM pending_confessions WHERE submission_id = %s;", (str(submission_id),))
+                cur.execute(
+                    "DELETE FROM pending_confessions WHERE submission_id = %s;",
+                    (str(submission_id),),
+                )
+
 
 def get_post_info(c_num):
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM confession_posts WHERE confession_num = %s;", (str(c_num),))
+            cur.execute(
+                "SELECT * FROM confession_posts WHERE confession_num = %s;",
+                (str(c_num),),
+            )
             row = cur.fetchone()
             if not row:
                 return {}
@@ -232,14 +294,16 @@ def get_post_info(c_num):
                 "msg_id": row["msg_id"],
                 "text": row["body"] or "",
                 "tags": row["tags"] or "",
-                "author_id": str(row["author_id"] or "")
+                "author_id": str(row["author_id"] or ""),
             }
+
 
 def save_post_info(c_num, msg_id, text, tags, author_id):
     with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("""
+                cur.execute(
+                    """
                     INSERT INTO confession_posts (confession_num, msg_id, body, tags, author_id)
                     VALUES (%s, %s, %s, %s, %s)
                     ON CONFLICT (confession_num) DO UPDATE SET
@@ -247,66 +311,88 @@ def save_post_info(c_num, msg_id, text, tags, author_id):
                         body = EXCLUDED.body,
                         tags = EXCLUDED.tags,
                         author_id = EXCLUDED.author_id;
-                """, (str(c_num), int(msg_id), text, tags, str(author_id)))
+                    """,
+                    (str(c_num), int(msg_id), text, tags, str(author_id)),
+                )
+
 
 def get_comments_for_confession(c_num):
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("""
+            cur.execute(
+                """
                 SELECT * FROM confession_comments
                 WHERE confession_num = %s
                 ORDER BY id ASC;
-            """, (str(c_num),))
+                """,
+                (str(c_num),),
+            )
             return cur.fetchall()
+
 
 def get_comments_page(c_num, page=0, per_page=COMMENTS_PER_PAGE):
     safe_page = max(0, int(page))
     offset = safe_page * per_page
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("""
+            cur.execute(
+                """
                 SELECT COUNT(*) AS total
                 FROM confession_comments
                 WHERE confession_num = %s;
-            """, (str(c_num),))
+                """,
+                (str(c_num),),
+            )
             total = int((cur.fetchone() or {}).get("total") or 0)
 
-            cur.execute("""
+            cur.execute(
+                """
                 SELECT *
                 FROM confession_comments
                 WHERE confession_num = %s
                 ORDER BY id ASC
                 LIMIT %s OFFSET %s;
-            """, (str(c_num), int(per_page), int(offset)))
+                """,
+                (str(c_num), int(per_page), int(offset)),
+            )
             rows = cur.fetchall()
     return rows, total
+
 
 def get_comment_by_id(comment_id):
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM confession_comments WHERE id = %s;", (int(comment_id),))
+            cur.execute(
+                "SELECT * FROM confession_comments WHERE id = %s;",
+                (int(comment_id),),
+            )
             return cur.fetchone()
+
 
 def add_comment_to_db(c_num, comment_dict):
     sender_str = str(comment_dict.get("sender_id") or "").strip()
     with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("""
+                cur.execute(
+                    """
                     INSERT INTO confession_comments
                     (confession_num, c_type, c_text, file_id, sender_id, reply_to, timestamp, liked_by, disliked_by)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb);
-                """, (
-                    str(c_num),
-                    comment_dict.get("type", "text"),
-                    comment_dict.get("text", ""),
-                    comment_dict.get("file_id"),
-                    sender_str,
-                    comment_dict.get("reply_to"),
-                    comment_dict.get("timestamp", ""),
-                    json.dumps([]),
-                    json.dumps([])
-                ))
+                    """,
+                    (
+                        str(c_num),
+                        comment_dict.get("type", "text"),
+                        comment_dict.get("text", ""),
+                        comment_dict.get("file_id"),
+                        sender_str,
+                        comment_dict.get("reply_to"),
+                        comment_dict.get("timestamp", ""),
+                        json.dumps([]),
+                        json.dumps([]),
+                    ),
+                )
+
 
 def recalculate_user_aura(target_uid):
     if not target_uid:
@@ -315,58 +401,82 @@ def recalculate_user_aura(target_uid):
     with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("""
+                cur.execute(
+                    """
                     SELECT liked_by, disliked_by
                     FROM confession_comments
                     WHERE sender_id = %s;
-                """, (s_uid,))
+                    """,
+                    (s_uid,),
+                )
                 rows = cur.fetchall()
 
                 net_aura = 0
                 for r in rows:
                     likes_count = len(r.get("liked_by") or [])
                     dislikes_count = len(r.get("disliked_by") or [])
-                    net_aura += (likes_count - dislikes_count)
+                    net_aura += likes_count - dislikes_count
 
-                cur.execute("""
+                cur.execute(
+                    """
                     INSERT INTO confession_users (user_id, nickname, bio, aura)
                     VALUES (%s, NULL, 'No bio set', %s)
                     ON CONFLICT (user_id) DO UPDATE SET aura = EXCLUDED.aura;
-                """, (s_uid, net_aura))
+                    """,
+                    (s_uid, net_aura),
+                )
                 return net_aura
+
 
 def update_comment_votes(comment_db_id, liked_by, disliked_by, comment_author_id):
     with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("""
+                cur.execute(
+                    """
                     UPDATE confession_comments
                     SET liked_by = %s::jsonb, disliked_by = %s::jsonb
                     WHERE id = %s;
-                """, (json.dumps(liked_by), json.dumps(disliked_by), int(comment_db_id)))
+                    """,
+                    (json.dumps(liked_by), json.dumps(disliked_by), int(comment_db_id)),
+                )
 
     if comment_author_id:
         recalculate_user_aura(comment_author_id)
 
+
 def get_user_profile(uid):
     s_uid = str(uid).strip()
     with get_db() as conn:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM confession_users WHERE user_id = %s;", (s_uid,))
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM confession_users WHERE user_id = %s;",
+                (s_uid,),
+            )
+            row = cur.fetchone()
+            if not row:
+                cur.execute(
+                    """
+                    INSERT INTO confession_users (user_id, nickname, bio, aura)
+                    VALUES (%s, NULL, 'No bio set', 0)
+                    ON CONFLICT (user_id) DO NOTHING
+                    RETURNING *;
+                    """,
+                    (s_uid,),
+                )
                 row = cur.fetchone()
                 if not row:
-                    cur.execute("""
-                        INSERT INTO confession_users (user_id, nickname, bio, aura)
-                        VALUES (%s, NULL, 'No bio set', 0)
-                        ON CONFLICT (user_id) DO NOTHING
-                        RETURNING *;
-                    """, (s_uid,))
+                    cur.execute(
+                        "SELECT * FROM confession_users WHERE user_id = %s;",
+                        (s_uid,),
+                    )
                     row = cur.fetchone()
-                    if not row:
-                        cur.execute("SELECT * FROM confession_users WHERE user_id = %s;", (s_uid,))
-                        row = cur.fetchone()
-                return dict(row) if row else {"user_id": s_uid, "nickname": None, "bio": "No bio set", "aura": 0}
+            return (
+                dict(row)
+                if row
+                else {"user_id": s_uid, "nickname": None, "bio": "No bio set", "aura": 0}
+            )
+
 
 def update_user_profile(uid, nickname=None, bio=None):
     s_uid = str(uid).strip()
@@ -378,75 +488,161 @@ def update_user_profile(uid, nickname=None, bio=None):
     with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("""
+                cur.execute(
+                    """
                     INSERT INTO confession_users (user_id, nickname, bio, aura)
                     VALUES (%s, %s, %s, %s)
                     ON CONFLICT (user_id) DO UPDATE SET
                         nickname = EXCLUDED.nickname,
                         bio = EXCLUDED.bio;
-                """, (s_uid, new_nick, new_bio, current_aura))
+                    """,
+                    (s_uid, new_nick, new_bio, current_aura),
+                )
 
     return get_user_profile(s_uid)
+
+
+def get_aura_badge(aura):
+    score = int(aura or 0)
+    if score >= 50:
+        return "👑 Legend"
+    if score >= 15:
+        return "⚡ Spark"
+    if score >= 1:
+        return "🔥 Rising Voice"
+    if score <= -10:
+        return "❄️ Cold Takes"
+    return "🌱 Newcomer"
+
+
+def get_user_activity_counts(uid):
+    s_uid = str(uid).strip()
+    if not s_uid:
+        return 0, 0
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS total FROM confession_posts WHERE author_id = %s;",
+                (s_uid,),
+            )
+            confessions_count = int((cur.fetchone() or {}).get("total") or 0)
+
+            cur.execute(
+                "SELECT COUNT(*) AS total FROM confession_comments WHERE sender_id = %s;",
+                (s_uid,),
+            )
+            comments_count = int((cur.fetchone() or {}).get("total") or 0)
+    return confessions_count, comments_count
+
 
 def create_or_get_ticket(uid):
     s_uid = str(uid).strip()
     with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("""
+                cur.execute(
+                    """
                     SELECT * FROM support_tickets
                     WHERE user_id = %s AND status = 'open'
                     ORDER BY created_at DESC LIMIT 1;
-                """, (s_uid,))
+                    """,
+                    (s_uid,),
+                )
                 existing = cur.fetchone()
                 if existing:
                     return existing["ticket_id"]
 
                 ticket_id = f"TKT-{uuid.uuid4().hex[:6].upper()}"
-                cur.execute("""
+                cur.execute(
+                    """
                     INSERT INTO support_tickets (ticket_id, user_id, status, active_admin_id, created_at)
                     VALUES (%s, %s, 'open', NULL, %s);
-                """, (ticket_id, s_uid, time.strftime("%Y-%m-%d %H:%M:%S")))
+                    """,
+                    (ticket_id, s_uid, time.strftime("%Y-%m-%d %H:%M:%S")),
+                )
                 return ticket_id
+
 
 def get_ticket(ticket_id):
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM support_tickets WHERE ticket_id = %s;", (str(ticket_id),))
+            cur.execute(
+                "SELECT * FROM support_tickets WHERE ticket_id = %s;",
+                (str(ticket_id),),
+            )
             return cur.fetchone()
+
 
 def set_ticket_active_admin(ticket_id, admin_id):
     with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("""
+                cur.execute(
+                    """
                     UPDATE support_tickets
                     SET active_admin_id = %s, status = 'open'
                     WHERE ticket_id = %s;
-                """, (str(admin_id), str(ticket_id)))
+                    """,
+                    (str(admin_id), str(ticket_id)),
+                )
+
 
 def clear_ticket_active_admin(ticket_id):
     with get_db() as conn:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("""
+                cur.execute(
+                    """
                     UPDATE support_tickets
                     SET active_admin_id = NULL
                     WHERE ticket_id = %s;
-                """, (str(ticket_id),))
+                    """,
+                    (str(ticket_id),),
+                )
+
 
 init_db()
 
+state_lock = Lock()
 users_data = {}
 admin_reply_sessions = {}
-rate_limit_cache = {}
+confession_rate_limit = {}
+comment_rate_limit = {}
 
 ALL_CATEGORIES = [
     "Relationship", "Family", "Exam", "School",
     "Friendship", "Religion", "Mental", "Addiction",
     "Harassment", "Crush", "Health", "Trauma",
-    "Sexual", "General", "Information", "Other"
+    "Sexual", "General", "Information", "Other",
 ]
+
+
+def ensure_user_state(uid):
+    with state_lock:
+        return users_data.setdefault(
+            uid,
+            {
+                "state": "IDLE",
+                "text": "",
+                "categories": [],
+                "target_confession": None,
+                "reply_to_idx": None,
+                "support_ticket": None,
+            },
+        )
+
+
+def reset_user_state(uid):
+    with state_lock:
+        users_data[uid] = {
+            "state": "IDLE",
+            "text": "",
+            "categories": [],
+            "target_confession": None,
+            "reply_to_idx": None,
+            "support_ticket": None,
+        }
+
 
 # ---------- SAFE PARSING HELPERS ----------
 def parse_int_or_none(value):
@@ -456,6 +652,7 @@ def parse_int_or_none(value):
     if s.isdigit():
         return int(s)
     return None
+
 
 def parse_cpage_data(data):
     parts = data.split("_", 2)
@@ -467,6 +664,7 @@ def parse_cpage_data(data):
         return None, None
     return c_num, page
 
+
 def parse_vote_or_reply_data(data):
     parts = data.split("_", 2)
     if len(parts) != 3:
@@ -477,6 +675,7 @@ def parse_vote_or_reply_data(data):
         return None, None, None
     return action, c_num, comment_id
 
+
 # ---------- KEYBOARDS ----------
 def main_menu_keyboard():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
@@ -484,29 +683,34 @@ def main_menu_keyboard():
     markup.row(types.KeyboardButton("👤 Profile"), types.KeyboardButton("ℹ️ Help"))
     return markup
 
+
 def cancel_reply_keyboard():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    markup.row(types.KeyboardButton("❌ Cancel"))
+    markup.row(types.KeyboardButton("✖️ Cancel"))
     return markup
+
 
 def help_inline_markup():
     markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(types.InlineKeyboardButton("📩 Contact Admin", callback_data="help_contact_admin"))
     return markup
 
+
 def ticket_admin_markup(ticket_id):
     markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(types.InlineKeyboardButton("💬 Reply to User", callback_data=f"tkt_reply_{ticket_id}"))
     return markup
 
+
 def preview_inline_markup():
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.row(
         types.InlineKeyboardButton("✅ Submit", callback_data="btn_submit"),
-        types.InlineKeyboardButton("✍ Edit", callback_data="btn_edit")
+        types.InlineKeyboardButton("✍️ Edit", callback_data="btn_edit"),
     )
     markup.row(types.InlineKeyboardButton("❌ Cancel", callback_data="btn_cancel"))
     return markup
+
 
 def categories_inline_markup(selected_cats):
     markup = types.InlineKeyboardMarkup(row_width=2)
@@ -520,31 +724,29 @@ def categories_inline_markup(selected_cats):
     markup.row(types.InlineKeyboardButton("❌ Cancel Selection", callback_data="btn_cancel"))
     return markup
 
+
 def profile_inline_markup():
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.row(types.InlineKeyboardButton("✍ Edit Profile", callback_data="prof_edit"))
-    markup.row(types.InlineKeyboardButton("📑 My Confessions", callback_data="prof_confessions"),
-               types.InlineKeyboardButton("💬 My Comments", callback_data="prof_comments"))
-    markup.row(types.InlineKeyboardButton("👥 Following", callback_data="prof_following"),
-               types.InlineKeyboardButton("👥 Followers", callback_data="prof_followers"))
-    markup.row(types.InlineKeyboardButton("⚙️ Settings", callback_data="prof_settings"))
-    markup.row(types.InlineKeyboardButton("💬 My Chats", callback_data="prof_chats"))
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(types.InlineKeyboardButton("✍️ Edit Profile", callback_data="prof_edit"))
     return markup
+
 
 def edit_profile_inline_markup():
     markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(
         types.InlineKeyboardButton("✏️ Change Nickname", callback_data="edit_prof_nick"),
         types.InlineKeyboardButton("📝 Set/Update Bio", callback_data="edit_prof_bio"),
-        types.InlineKeyboardButton("🔙 Back to Profile", callback_data="back_to_profile")
+        types.InlineKeyboardButton("🔙 Back to Profile", callback_data="back_to_profile"),
     )
     return markup
+
 
 def channel_comment_button(c_num, count):
     markup = types.InlineKeyboardMarkup()
     url = f"https://t.me/{BOT_USERNAME}?start=comm_{c_num}"
     markup.add(types.InlineKeyboardButton(f"💬 View / Add Comments ({count})", url=url))
     return markup
+
 
 def confession_hub_markup(c_num, count):
     markup = types.InlineKeyboardMarkup(row_width=1)
@@ -553,14 +755,16 @@ def confession_hub_markup(c_num, count):
     markup.add(b_add, b_browse)
     return markup
 
+
 def comment_action_markup(c_num, comment_id, likes, dislikes):
     markup = types.InlineKeyboardMarkup(row_width=3)
     markup.row(
-        types.InlineKeyboardButton(f"👍🏼 {likes}", callback_data=f"like_{c_num}_{comment_id}"),
-        types.InlineKeyboardButton(f"👎🏼 {dislikes}", callback_data=f"dislike_{c_num}_{comment_id}"),
-        types.InlineKeyboardButton("Reply", callback_data=f"rep_{c_num}_{comment_id}")
+        types.InlineKeyboardButton(f"👍 {likes}", callback_data=f"like_{c_num}_{comment_id}"),
+        types.InlineKeyboardButton(f"👎 {dislikes}", callback_data=f"dislike_{c_num}_{comment_id}"),
+        types.InlineKeyboardButton("Reply", callback_data=f"rep_{c_num}_{comment_id}"),
     )
     return markup
+
 
 def is_admin_user(user_id):
     if not user_id:
@@ -570,6 +774,7 @@ def is_admin_user(user_id):
         return member.status in ["creator", "administrator"]
     except Exception:
         return False
+
 
 # ---------- REAL-TIME CHANNEL BUTTON UPDATE ----------
 def update_channel_comment_count(c_num):
@@ -586,10 +791,11 @@ def update_channel_comment_count(c_num):
         bot.edit_message_reply_markup(
             chat_id=CHANNEL_ID,
             message_id=int(msg_id),
-            reply_markup=channel_comment_button(c_num, total_comments)
+            reply_markup=channel_comment_button(c_num, total_comments),
         )
     except Exception as e:
         print(f"[Error] Failed to edit channel markup: {e}", flush=True)
+
 
 # ---------- CONFESSION LANDING HUB & COMMENT BROWSING ----------
 def show_confession_hub(chat_id, c_num):
@@ -606,7 +812,13 @@ def show_confession_hub(chat_id, c_num):
         parts.append(html.escape(original_tags))
 
     hub_text = "\n\n".join(parts)
-    bot.send_message(chat_id, hub_text, reply_markup=confession_hub_markup(c_num, count), parse_mode="HTML")
+    bot.send_message(
+        chat_id,
+        hub_text,
+        reply_markup=confession_hub_markup(c_num, count),
+        parse_mode="HTML",
+    )
+
 
 def display_browse_comments(chat_id, c_num, page=0):
     post_info = get_post_info(c_num)
@@ -620,7 +832,7 @@ def display_browse_comments(chat_id, c_num, page=0):
             chat_id,
             f"💬 <b>Comments for Confession #{c_num}</b>\n\nNo comments yet! Be the first to share your thoughts anonymously.",
             reply_markup=markup,
-            parse_mode="HTML"
+            parse_mode="HTML",
         )
         return
 
@@ -659,7 +871,7 @@ def display_browse_comments(chat_id, c_num, page=0):
             link_url = f"https://t.me/{BOT_USERNAME}?start=user_{c_sender_id}"
 
         safe_name = html.escape(str(display_name))
-        user_link = f"<a href=\"{link_url}\"><b>{safe_name}</b></a>" if link_url else f"<b>{safe_name}</b>"
+        user_link = f'<a href="{link_url}"><b>{safe_name}</b></a>' if link_url else f"<b>{safe_name}</b>"
         user_info = f"👤 {user_link}    ⚡ {aura_count} Aura"
 
         reply_quote = ""
@@ -676,26 +888,32 @@ def display_browse_comments(chat_id, c_num, page=0):
                     bot.send_message(chat_id, reply_quote, parse_mode="HTML")
                 bot.send_sticker(chat_id, c_file_id)
                 bot.send_message(
-                    chat_id, user_info,
+                    chat_id,
+                    user_info,
                     reply_markup=comment_action_markup(c_num, comment_id, c_likes, c_dislikes),
-                    parse_mode="HTML", disable_web_page_preview=True
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
                 )
             elif c_type == "animation" and c_file_id:
                 if reply_quote:
                     bot.send_message(chat_id, reply_quote, parse_mode="HTML")
                 bot.send_animation(chat_id, c_file_id)
                 bot.send_message(
-                    chat_id, user_info,
+                    chat_id,
+                    user_info,
                     reply_markup=comment_action_markup(c_num, comment_id, c_likes, c_dislikes),
-                    parse_mode="HTML", disable_web_page_preview=True
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
                 )
             else:
                 clean_text = html.escape(str(c_text)) if c_text else ""
                 body_message = f"{reply_quote}💬 {clean_text}\n\n{user_info}"
                 bot.send_message(
-                    chat_id, body_message,
+                    chat_id,
+                    body_message,
                     reply_markup=comment_action_markup(c_num, comment_id, c_likes, c_dislikes),
-                    parse_mode="HTML", disable_web_page_preview=True
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
                 )
         except Exception as e:
             print(f"[Error rendering comment]: {e}", flush=True)
@@ -716,63 +934,90 @@ def display_browse_comments(chat_id, c_num, page=0):
         chat_id,
         f"Showing {start_num}–{end_num} of {total} comment(s) (Page {safe_page + 1}/{total_pages}).",
         reply_markup=bottom_markup,
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
+
 # ---------- START COMMAND & DEEP LINKING ----------
-@bot.message_handler(commands=['start'])
+@bot.message_handler(commands=["start"])
 def handle_start(message):
     uid = message.from_user.id if message.from_user else message.chat.id
-    user = users_data.setdefault(uid, {
-        "state": "IDLE", "text": "", "categories": [],
-        "target_confession": None, "reply_to_idx": None
-    })
+    user = ensure_user_state(uid)
 
     raw_text = message.text or ""
     parts = raw_text.strip().split()
 
-    if len(parts) > 1 and "comm_" in parts[1]:
-        c_num_str = parts[1].split("comm_")[1].strip()
+    if len(parts) > 1 and parts[1].startswith("comm_"):
+        c_num_str = parts[1].removeprefix("comm_").strip()
         if c_num_str.isdigit():
             c_num = int(c_num_str)
-            user["target_confession"] = str(c_num)
-            user["state"] = "IDLE"
-            user["reply_to_idx"] = None
+            with state_lock:
+                user["target_confession"] = str(c_num)
+                user["state"] = "IDLE"
+                user["reply_to_idx"] = None
             show_confession_hub(message.chat.id, c_num)
             return
 
-    if len(parts) > 1 and "user_" in parts[1]:
-        target_uid = parts[1].split("user_")[1].strip()
+    if len(parts) > 1 and parts[1].startswith("user_"):
+        target_uid = parts[1].removeprefix("user_").strip()
+        if not target_uid or not target_uid.isdigit():
+            bot.send_message(message.chat.id, "⚠️ Invalid profile link.", parse_mode="HTML")
+            return
         target_profile = get_user_profile(target_uid)
         name = (target_profile.get("nickname") or "").strip() or "Anonymous"
-        bio = target_profile.get("bio") or "No bio set"
+        bio = (target_profile.get("bio") or "").strip() or "No bio set"
         aura = int(target_profile.get("aura") or 0)
+        badge = get_aura_badge(aura)
+        confessions_count, comments_count = get_user_activity_counts(target_uid)
         public_profile_text = (
-            f"👤 <b>{html.escape(name)}</b>\n\n"
-            f"⚡ <b>Aura:</b> {aura}\n\n"
-            f"<i>{html.escape(bio)}</i>"
+            f"🎭 <b>{html.escape(name)}</b>  •  <i>{html.escape(badge)}</i>\n"
+            "──────────────────────\n"
+            f"⚡ <b>Aura:</b> <code>{aura}</code>\n"
+            f"📝 <b>Confessions:</b> <code>{confessions_count}</code>  |  "
+            f"💬 <b>Comments:</b> <code>{comments_count}</code>\n"
+            f'💭 <i>"{html.escape(bio)}"</i>\n'
+            "──────────────────────\n"
+            "🔒 <i>Anonymous community profile</i>"
         )
-        bot.send_message(message.chat.id, public_profile_text, parse_mode="HTML", disable_web_page_preview=True)
+        bot.send_message(
+            message.chat.id,
+            public_profile_text,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
         return
 
-    user["state"] = "IDLE"
-    bot.send_message(message.chat.id, "Welcome! Use Confess to submit confessions", reply_markup=main_menu_keyboard(), parse_mode="HTML")
+    with state_lock:
+        user["state"] = "IDLE"
+    bot.send_message(
+        message.chat.id,
+        "Welcome! Use <b>✍️ Confess</b> to submit confessions.",
+        reply_markup=main_menu_keyboard(),
+        parse_mode="HTML",
+    )
+
 
 # ---------- CANCEL REPLY COMMAND FOR ADMINS ----------
-@bot.message_handler(commands=['cancel_reply'], func=lambda m: m.chat.id == ADMIN_GROUP_ID)
+@bot.message_handler(commands=["cancel_reply"], func=lambda m: m.chat.id == ADMIN_GROUP_ID)
 def handle_admin_cancel_reply(message):
     admin_id = message.from_user.id
-    ticket_id = admin_reply_sessions.pop(admin_id, None)
+    with state_lock:
+        ticket_id = admin_reply_sessions.pop(admin_id, None)
     if ticket_id:
         ticket = get_ticket(ticket_id)
         if ticket and str(ticket.get("active_admin_id")) == str(admin_id):
             clear_ticket_active_admin(ticket_id)
-        bot.reply_to(message, f"🔒 Closed active reply session for <b>{html.escape(ticket_id)}</b>.", parse_mode="HTML")
+        bot.reply_to(
+            message,
+            f"🔒 Closed active reply session for <b>{html.escape(ticket_id)}</b>.",
+            parse_mode="HTML",
+        )
     else:
         bot.reply_to(message, "You do not have an active ticket reply session.")
 
+
 # ---------- ADMIN GROUP REPLIES (TEXT OR PHOTO) ----------
-@bot.message_handler(content_types=['text', 'photo'], func=lambda m: m.chat.id == ADMIN_GROUP_ID)
+@bot.message_handler(content_types=["text", "photo"], func=lambda m: m.chat.id == ADMIN_GROUP_ID)
 def handle_admin_group_messages(message):
     if not message.from_user or message.from_user.is_bot:
         return
@@ -791,14 +1036,16 @@ def handle_admin_group_messages(message):
                     break
 
     if not ticket_id:
-        ticket_id = admin_reply_sessions.get(admin_id)
+        with state_lock:
+            ticket_id = admin_reply_sessions.get(admin_id)
 
     if not ticket_id:
         return
 
     ticket = get_ticket(ticket_id)
     if not ticket:
-        admin_reply_sessions.pop(admin_id, None)
+        with state_lock:
+            admin_reply_sessions.pop(admin_id, None)
         return
 
     active_admin = ticket.get("active_admin_id")
@@ -806,7 +1053,7 @@ def handle_admin_group_messages(message):
         bot.reply_to(
             message,
             f"⚠️ Ticket <b>{html.escape(ticket_id)}</b> is currently being handled by another admin.",
-            parse_mode="HTML"
+            parse_mode="HTML",
         )
         return
 
@@ -831,90 +1078,128 @@ def handle_admin_group_messages(message):
     except Exception as e:
         bot.reply_to(message, f"⚠️ Failed to deliver reply to user: {e}")
 
+
 # ---------- MAIN MENU BUTTONS ----------
-@bot.message_handler(func=lambda m: m.chat.type == 'private' and m.text and ("Confess" in m.text))
+@bot.message_handler(func=lambda m: m.chat.type == "private" and m.text and ("Confess" in m.text))
 def handle_confess_button(message):
     uid = message.from_user.id if message.from_user else message.chat.id
     now = time.time()
-    if now - rate_limit_cache.get(uid, 0) < 20:
-        remaining = int(20 - (now - rate_limit_cache.get(uid, 0)))
-        bot.send_message(message.chat.id, f"⏳ Please wait {remaining} seconds before submitting another confession.", parse_mode="HTML")
+    with state_lock:
+        last_submit = confession_rate_limit.get(uid, 0)
+    if now - last_submit < CONFESSION_COOLDOWN_SECONDS:
+        remaining = int(CONFESSION_COOLDOWN_SECONDS - (now - last_submit))
+        bot.send_message(
+            message.chat.id,
+            f"⚠️ Please wait {remaining} seconds before submitting another confession.",
+            parse_mode="HTML",
+        )
         return
 
-    user = users_data.setdefault(uid, {})
-    user["state"] = "WAITING_TEXT"
-    user["text"] = ""
-    user["categories"] = []
-    user["reply_to_idx"] = None
-    bot.send_message(message.chat.id, "Please send the text of your confession. You will be able to review, edit, or enhance it next", reply_markup=cancel_reply_keyboard(), parse_mode="HTML")
+    user = ensure_user_state(uid)
+    with state_lock:
+        user["state"] = "WAITING_TEXT"
+        user["text"] = ""
+        user["categories"] = []
+        user["reply_to_idx"] = None
+    bot.send_message(
+        message.chat.id,
+        "Please send the text of your confession. You will be able to review or edit it next.",
+        reply_markup=cancel_reply_keyboard(),
+        parse_mode="HTML",
+    )
 
-@bot.message_handler(func=lambda m: m.chat.type == 'private' and m.text and ("Cancel" in m.text))
+
+@bot.message_handler(func=lambda m: m.chat.type == "private" and m.text and ("Cancel" in m.text))
 def handle_cancel_button(message):
     uid = message.from_user.id if message.from_user else message.chat.id
-    if uid in users_data:
-        users_data[uid]["state"] = "IDLE"
-        users_data[uid]["categories"] = []
-        users_data[uid]["text"] = ""
-        users_data[uid]["target_confession"] = None
-        users_data[uid]["reply_to_idx"] = None
-        users_data[uid]["support_ticket"] = None
-    bot.send_message(message.chat.id, "Action cancelled. You are back at the main menu.", reply_markup=main_menu_keyboard(), parse_mode="HTML")
+    reset_user_state(uid)
+    bot.send_message(
+        message.chat.id,
+        "Action cancelled. You are back at the main menu.",
+        reply_markup=main_menu_keyboard(),
+        parse_mode="HTML",
+    )
+
 
 def show_my_profile(uid, chat_id=None, message_id=None):
     if not chat_id:
         chat_id = uid
     prof = get_user_profile(uid)
-    name = (prof.get("nickname") or "").strip() or "None Anonymous"
-    bio = prof.get("bio") or "No bio set"
+    name = (prof.get("nickname") or "").strip() or "Anonymous"
+    bio = (prof.get("bio") or "").strip() or "No bio set"
     aura = int(prof.get("aura") or 0)
+    badge = get_aura_badge(aura)
+    confessions_count, comments_count = get_user_activity_counts(uid)
 
     profile_text = (
-        f"<b>{html.escape(name)}</b>\n\n"
-        f"⚡ <b>Aura:</b> {aura}\n"
-        "👥 <b>Followers:</b> 0 | <b>Following:</b> 0\n\n"
-        f"<i>{html.escape(bio)}</i>"
+        f"🎭 <b>{html.escape(name)}</b>  •  <i>{html.escape(badge)}</i>\n"
+        "──────────────────────\n"
+        f"⚡ <b>Aura:</b> <code>{aura}</code>\n"
+        f"📝 <b>Confessions:</b> <code>{confessions_count}</code>  |  "
+        f"💬 <b>Comments:</b> <code>{comments_count}</code>\n"
+        f'💭 <i>"{html.escape(bio)}"</i>'
     )
 
     if message_id:
         try:
             bot.edit_message_text(
-                profile_text, chat_id=chat_id, message_id=message_id,
-                reply_markup=profile_inline_markup(), parse_mode="HTML", disable_web_page_preview=True
+                profile_text,
+                chat_id=chat_id,
+                message_id=message_id,
+                reply_markup=profile_inline_markup(),
+                parse_mode="HTML",
+                disable_web_page_preview=True,
             )
             return
         except Exception:
             pass
 
-    bot.send_message(chat_id, profile_text, reply_markup=profile_inline_markup(), parse_mode="HTML", disable_web_page_preview=True)
+    bot.send_message(
+        chat_id,
+        profile_text,
+        reply_markup=profile_inline_markup(),
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
 
-@bot.message_handler(func=lambda m: m.chat.type == 'private' and m.text and ("Profile" in m.text))
+
+@bot.message_handler(func=lambda m: m.chat.type == "private" and m.text and ("Profile" in m.text))
 def handle_profile_button(message):
     uid = message.from_user.id if message.from_user else message.chat.id
     show_my_profile(uid, chat_id=message.chat.id)
 
-@bot.message_handler(func=lambda m: m.chat.type == 'private' and m.text and ("Help" in m.text))
+
+@bot.message_handler(func=lambda m: m.chat.type == "private" and m.text and ("Help" in m.text))
 def handle_help_button(message):
     help_text = (
-        "ℹ <b>BDU Confessions Help</b>\n\n"
-        "• Tap <b>✍ Confess</b> to submit a secret or campus story.\n"
+        "ℹ️ <b>BDU Confessions Help</b>\n\n"
+        "• Tap <b>✍️ Confess</b> to submit a secret or campus story.\n"
         "• Submissions and comments are 100% anonymous.\n"
         "• Respect community guidelines: No names, no doxxing, no hate speech.\n\n"
         "Need direct help from an admin? Tap <b>Contact Admin</b> below."
     )
     bot.send_message(message.chat.id, help_text, reply_markup=help_inline_markup(), parse_mode="HTML")
 
+
 # ---------- PRIVATE MESSAGE HANDLER (CONTACT ADMIN, PROFILE, CONFESSION, COMMENT) ----------
-@bot.message_handler(content_types=['text', 'photo', 'sticker', 'animation', 'document'], func=lambda m: m.chat.type == 'private')
+@bot.message_handler(
+    content_types=["text", "photo", "sticker", "animation", "document"],
+    func=lambda m: m.chat.type == "private",
+)
 def handle_incoming_messages(message):
     uid = message.from_user.id if message.from_user else message.chat.id
-    user = users_data.setdefault(uid, {
-        "state": "IDLE", "text": "", "categories": [],
-        "target_confession": None, "reply_to_idx": None, "support_ticket": None
-    })
+    user = ensure_user_state(uid)
 
-    if user.get("state") == "WAITING_ADMIN_MESSAGE":
-        ticket_id = user.get("support_ticket") or create_or_get_ticket(uid)
-        user["support_ticket"] = ticket_id
+    with state_lock:
+        current_state = user.get("state", "IDLE")
+        current_ticket = user.get("support_ticket")
+        target_confession = user.get("target_confession")
+        reply_to_idx = user.get("reply_to_idx")
+
+    if current_state == "WAITING_ADMIN_MESSAGE":
+        ticket_id = current_ticket or create_or_get_ticket(uid)
+        with state_lock:
+            user["support_ticket"] = ticket_id
 
         if message.content_type == "photo" and message.photo:
             file_id = message.photo[-1].file_id
@@ -925,13 +1210,13 @@ def handle_incoming_messages(message):
             bot.send_photo(ADMIN_GROUP_ID, file_id, caption=header, reply_markup=ticket_admin_markup(ticket_id), parse_mode="HTML")
             bot.send_message(
                 message.chat.id,
-                f"✅ Sent to admins (Ticket: <code>{html.escape(ticket_id)}</code>). You can send another message or tap <b>❌ Cancel</b>.",
+                f"✅ Sent to admins (Ticket: <code>{html.escape(ticket_id)}</code>). You can send another message or tap <b>✖️ Cancel</b>.",
                 reply_markup=cancel_reply_keyboard(),
-                parse_mode="HTML"
+                parse_mode="HTML",
             )
             return
 
-        elif message.content_type == "text" and message.text:
+        if message.content_type == "text" and message.text:
             text_val = message.text.strip()
             if not text_val:
                 bot.send_message(message.chat.id, "Please enter a non-empty message or send an image.", parse_mode="HTML")
@@ -946,15 +1231,14 @@ def handle_incoming_messages(message):
                 message.chat.id,
                 f"✅ Sent to admins (Ticket: <code>{html.escape(ticket_id)}</code>). You can send another message or tap <b>❌ Cancel</b>.",
                 reply_markup=cancel_reply_keyboard(),
-                parse_mode="HTML"
+                parse_mode="HTML",
             )
             return
 
-        else:
-            bot.send_message(message.chat.id, "⚠️ Please send a text message or a photo/image.", parse_mode="HTML")
-            return
+        bot.send_message(message.chat.id, "⚠️ Please send a text message or a photo/image.", parse_mode="HTML")
+        return
 
-    if user.get("state") == "WAITING_NICKNAME":
+    if current_state == "WAITING_NICKNAME":
         if message.content_type != "text":
             bot.send_message(message.chat.id, "Please send a text message for your nickname.", parse_mode="HTML")
             return
@@ -971,13 +1255,19 @@ def handle_incoming_messages(message):
             print(f"[Error] Nickname update failed for {uid}: {e}", flush=True)
             bot.send_message(message.chat.id, "⚠️ Could not save your nickname right now. Please try again.", parse_mode="HTML")
             return
-        user["state"] = "IDLE"
+        with state_lock:
+            user["state"] = "IDLE"
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton("🔙 Back to Profile", callback_data="back_to_profile"))
-        bot.send_message(message.chat.id, f"✅ Nickname updated to: <b>{html.escape(new_nick)}</b>", reply_markup=markup, parse_mode="HTML")
+        bot.send_message(
+            message.chat.id,
+            f"✅ Nickname updated to: <b>{html.escape(new_nick)}</b>",
+            reply_markup=markup,
+            parse_mode="HTML",
+        )
         return
 
-    elif user.get("state") == "WAITING_BIO":
+    if current_state == "WAITING_BIO":
         if message.content_type != "text":
             bot.send_message(message.chat.id, "Please send a text message for your bio.", parse_mode="HTML")
             return
@@ -994,26 +1284,28 @@ def handle_incoming_messages(message):
             print(f"[Error] Bio update failed for {uid}: {e}", flush=True)
             bot.send_message(message.chat.id, "⚠️ Could not save your bio right now. Please try again.", parse_mode="HTML")
             return
-        user["state"] = "IDLE"
+        with state_lock:
+            user["state"] = "IDLE"
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton("🔙 Back to Profile", callback_data="back_to_profile"))
         bot.send_message(message.chat.id, "✅ Bio updated!", reply_markup=markup, parse_mode="HTML")
         return
 
-    elif user.get("state") == "WAITING_TEXT":
+    if current_state == "WAITING_TEXT":
         if message.content_type != "text":
-            bot.send_message(message.chat.id, "⚠ Confessions must be sent as text.", parse_mode="HTML")
+            bot.send_message(message.chat.id, "⚠️ Confessions must be sent as text.", parse_mode="HTML")
             return
         raw_text = message.text.strip()
         if len(raw_text) < 10:
-            bot.send_message(message.chat.id, "⚠ Your confession is too short. Please provide at least 10 characters.", parse_mode="HTML")
+            bot.send_message(message.chat.id, "⚠️ Your confession is too short. Please provide at least 10 characters.", parse_mode="HTML")
             return
         if len(raw_text) > 1500:
             bot.send_message(message.chat.id, "⚠️ Your confession exceeds the 1,500 character limit.", parse_mode="HTML")
             return
 
-        user["text"] = raw_text
-        user["state"] = "PREVIEW"
+        with state_lock:
+            user["text"] = raw_text
+            user["state"] = "PREVIEW"
         preview_body = html.escape(raw_text)
         preview_text = (
             "Here is a preview of your confession:\n\n"
@@ -1021,25 +1313,53 @@ def handle_incoming_messages(message):
             "Please review it and choose an option below."
         )
         bot.send_message(message.chat.id, preview_text, reply_markup=preview_inline_markup(), parse_mode="HTML")
+        return
 
-    elif user.get("state") == "WAITING_COMMENT":
-        target = user.get("target_confession")
-        if not target:
-            bot.send_message(message.chat.id, "Session expired. Please click '💬 View / Add Comments' from the channel again.", reply_markup=main_menu_keyboard(), parse_mode="HTML")
-            user["state"] = "IDLE"
+    if current_state == "WAITING_COMMENT":
+        if not target_confession:
+            bot.send_message(
+                message.chat.id,
+                "Session expired. Please click '💬 View / Add Comments' from the channel again.",
+                reply_markup=main_menu_keyboard(),
+                parse_mode="HTML",
+            )
+            with state_lock:
+                user["state"] = "IDLE"
             return
 
-        c_key = str(target)
-        reply_to = user.get("reply_to_idx")
+        now = time.time()
+        with state_lock:
+            last_comment = comment_rate_limit.get(uid, 0)
+        if now - last_comment < COMMENT_COOLDOWN_SECONDS:
+            remaining = int(COMMENT_COOLDOWN_SECONDS - (now - last_comment)) + 1
+            bot.send_message(
+                message.chat.id,
+                f"⚠️ Please wait {remaining}s before posting another comment.",
+                parse_mode="HTML",
+            )
+            return
+
+        c_key = str(target_confession)
         new_comment = {
             "sender_id": str(uid),
-            "reply_to": reply_to,
-            "timestamp": time.strftime("%b %d, %H:%M")
+            "reply_to": reply_to_idx,
+            "timestamp": time.strftime("%b %d, %H:%M"),
         }
 
         if message.content_type == "text":
+            clean_comment = message.text.strip()
+            if not clean_comment:
+                bot.send_message(message.chat.id, "⚠️ Comment cannot be empty.", parse_mode="HTML")
+                return
+            if len(clean_comment) > MAX_COMMENT_LENGTH:
+                bot.send_message(
+                    message.chat.id,
+                    f"⚠️ Comment exceeds the {MAX_COMMENT_LENGTH} character limit.",
+                    parse_mode="HTML",
+                )
+                return
             new_comment["type"] = "text"
-            new_comment["text"] = message.text.strip()
+            new_comment["text"] = clean_comment
         elif message.content_type == "sticker" and message.sticker:
             new_comment["type"] = "sticker"
             new_comment["file_id"] = message.sticker.file_id
@@ -1055,7 +1375,7 @@ def handle_incoming_messages(message):
                 new_comment["file_id"] = message.document.file_id
                 new_comment["text"] = "[GIF]"
             else:
-                bot.send_message(message.chat.id, "⚠ Only Text, Stickers, and GIFs are supported as comments.", parse_mode="HTML")
+                bot.send_message(message.chat.id, "⚠️ Only Text, Stickers, and GIFs are supported as comments.", parse_mode="HTML")
                 return
         else:
             bot.send_message(message.chat.id, "⚠️ Unsupported comment format. Please send Text, Sticker, or GIF.", parse_mode="HTML")
@@ -1069,12 +1389,21 @@ def handle_incoming_messages(message):
             bot.send_message(message.chat.id, "⚠️ Could not save your comment right now. Please try again.", parse_mode="HTML")
             return
 
+        with state_lock:
+            comment_rate_limit[uid] = time.time()
+            user["state"] = "IDLE"
+            user["reply_to_idx"] = None
+
         update_channel_comment_count(c_key)
 
-        user["state"] = "IDLE"
-        user["reply_to_idx"] = None
-        bot.send_message(message.chat.id, "✅ <b>Your anonymous comment has been posted!</b>", reply_markup=main_menu_keyboard(), parse_mode="HTML")
+        bot.send_message(
+            message.chat.id,
+            "✅ <b>Your anonymous comment has been posted!</b>",
+            reply_markup=main_menu_keyboard(),
+            parse_mode="HTML",
+        )
         display_browse_comments(message.chat.id, c_key)
+
 
 # ---------- INLINE CALLBACK HANDLERS ----------
 @bot.callback_query_handler(func=lambda call: True)
@@ -1083,21 +1412,19 @@ def handle_callbacks(call):
     uid = actor_id if actor_id is not None else call.message.chat.id
     chat_id = call.message.chat.id
     data = call.data or ""
-    user = users_data.setdefault(uid, {
-        "state": "IDLE", "text": "", "categories": [],
-        "target_confession": None, "reply_to_idx": None, "support_ticket": None
-    })
+    user = ensure_user_state(uid)
 
     if data == "help_contact_admin":
         ticket_id = create_or_get_ticket(uid)
-        user["state"] = "WAITING_ADMIN_MESSAGE"
-        user["support_ticket"] = ticket_id
+        with state_lock:
+            user["state"] = "WAITING_ADMIN_MESSAGE"
+            user["support_ticket"] = ticket_id
         bot.send_message(
             chat_id,
             f"📩 <b>Contact Admin</b> (Ticket: <code>{html.escape(ticket_id)}</code>)\n\n"
             "Send your message, photo, or photo with a caption below. Admins will reply to you here.",
             reply_markup=cancel_reply_keyboard(),
-            parse_mode="HTML"
+            parse_mode="HTML",
         )
         bot.answer_callback_query(call.id)
 
@@ -1117,36 +1444,41 @@ def handle_callbacks(call):
             bot.answer_callback_query(
                 call.id,
                 f"Admin {active_admin} is already replying to {ticket_id}.",
-                show_alert=True
+                show_alert=True,
             )
             return
 
         set_ticket_active_admin(ticket_id, actor_id)
-        admin_reply_sessions[actor_id] = ticket_id
+        with state_lock:
+            admin_reply_sessions[actor_id] = ticket_id
         admin_name = call.from_user.first_name if call.from_user and call.from_user.first_name else "Admin"
         bot.send_message(
             ADMIN_GROUP_ID,
             f"✍️ Admin <b>{html.escape(admin_name)}</b> is now replying to <code>{html.escape(ticket_id)}</code>.\n"
             "Send a text or photo message (or reply directly to the ticket card), or use /cancel_reply to finish.",
-            parse_mode="HTML"
+            parse_mode="HTML",
         )
         bot.answer_callback_query(call.id, f"Replying to {ticket_id}")
 
     elif data == "prof_edit":
         bot.edit_message_text(
             "<b>Edit Profile Settings:</b>\nChoose an action below:",
-            chat_id=chat_id, message_id=call.message.message_id,
-            reply_markup=edit_profile_inline_markup(), parse_mode="HTML"
+            chat_id=chat_id,
+            message_id=call.message.message_id,
+            reply_markup=edit_profile_inline_markup(),
+            parse_mode="HTML",
         )
         bot.answer_callback_query(call.id)
 
     elif data == "edit_prof_nick":
-        user["state"] = "WAITING_NICKNAME"
+        with state_lock:
+            user["state"] = "WAITING_NICKNAME"
         bot.send_message(chat_id, "✏️ Enter your new nickname (max 25 characters):", reply_markup=cancel_reply_keyboard())
         bot.answer_callback_query(call.id)
 
     elif data == "edit_prof_bio":
-        user["state"] = "WAITING_BIO"
+        with state_lock:
+            user["state"] = "WAITING_BIO"
         bot.send_message(chat_id, "📝 Enter your new bio (max 120 characters):", reply_markup=cancel_reply_keyboard())
         bot.answer_callback_query(call.id)
 
@@ -1159,9 +1491,10 @@ def handle_callbacks(call):
         if not c_num:
             bot.answer_callback_query(call.id, "Invalid confession ID.", show_alert=True)
             return
-        user["state"] = "WAITING_COMMENT"
-        user["target_confession"] = str(c_num)
-        user["reply_to_idx"] = None
+        with state_lock:
+            user["state"] = "WAITING_COMMENT"
+            user["target_confession"] = str(c_num)
+            user["reply_to_idx"] = None
         prompt_msg = (
             f"✍️ <b>Add Your Anonymous Comment for Confession #{html.escape(c_num)}</b>\n\n"
             "You can send your comment as:\n"
@@ -1190,29 +1523,36 @@ def handle_callbacks(call):
         bot.answer_callback_query(call.id)
 
     elif data == "btn_edit":
-        user["state"] = "WAITING_TEXT"
-        bot.edit_message_text("Please send the updated text of your confession:", chat_id=chat_id, message_id=call.message.message_id)
+        with state_lock:
+            user["state"] = "WAITING_TEXT"
+        bot.edit_message_text(
+            "Please send the updated text of your confession:",
+            chat_id=chat_id,
+            message_id=call.message.message_id,
+        )
 
     elif data == "btn_cancel":
-        user["state"] = "IDLE"
-        user["categories"] = []
-        user["text"] = ""
-        user["target_confession"] = None
-        user["reply_to_idx"] = None
-        user["support_ticket"] = None
+        reset_user_state(uid)
         try:
             bot.delete_message(chat_id=chat_id, message_id=call.message.message_id)
         except Exception:
             pass
-        bot.send_message(chat_id, "Action cancelled. You are back at the main menu.", reply_markup=main_menu_keyboard(), parse_mode="HTML")
+        bot.send_message(
+            chat_id,
+            "Action cancelled. You are back at the main menu.",
+            reply_markup=main_menu_keyboard(),
+            parse_mode="HTML",
+        )
 
     elif data == "btn_submit":
-        user["categories"] = []
-        user["state"] = "CHOOSING_CATEGORIES"
+        with state_lock:
+            user["categories"] = []
+            user["state"] = "CHOOSING_CATEGORIES"
         bot.edit_message_text(
             "Great! Now, please choose categories for your confession.",
-            chat_id=chat_id, message_id=call.message.message_id,
-            reply_markup=categories_inline_markup([])
+            chat_id=chat_id,
+            message_id=call.message.message_id,
+            reply_markup=categories_inline_markup([]),
         )
 
     elif data.startswith("toggle_"):
@@ -1220,22 +1560,33 @@ def handle_callbacks(call):
         if cat not in ALL_CATEGORIES:
             bot.answer_callback_query(call.id, "Unknown category.", show_alert=True)
             return
-        current_cats = user.get("categories", [])
-        if cat in current_cats:
-            current_cats.remove(cat)
-        else:
-            if len(current_cats) >= 3:
-                bot.answer_callback_query(call.id, "You can select a maximum of 3 categories.", show_alert=True)
-                return
-            current_cats.append(cat)
-        user["categories"] = current_cats
-        bot.edit_message_reply_markup(chat_id=chat_id, message_id=call.message.message_id, reply_markup=categories_inline_markup(current_cats))
+        with state_lock:
+            current_cats = list(user.get("categories", []))
+            if cat in current_cats:
+                current_cats.remove(cat)
+            else:
+                if len(current_cats) >= 3:
+                    bot.answer_callback_query(call.id, "You can select a maximum of 3 categories.", show_alert=True)
+                    return
+                current_cats.append(cat)
+            user["categories"] = current_cats
+        bot.edit_message_reply_markup(
+            chat_id=chat_id,
+            message_id=call.message.message_id,
+            reply_markup=categories_inline_markup(current_cats),
+        )
         bot.answer_callback_query(call.id, f"'{cat}' updated.")
 
     elif data == "done_cats":
-        selected = user.get("categories", []) or ["Other"]
+        with state_lock:
+            selected = list(user.get("categories", [])) or ["Other"]
+            confession_body = user.get("text", "")
+            user["state"] = "IDLE"
+            user["categories"] = []
+            user["text"] = ""
+            confession_rate_limit[uid] = time.time()
+
         cat_hashtags = " ".join([f"#{c.lower()}" for c in selected])
-        confession_body = user.get("text", "")
         submission_id = uuid.uuid4().hex[:10]
 
         save_pending_confession(submission_id, uid, confession_body, cat_hashtags)
@@ -1243,11 +1594,12 @@ def handle_callbacks(call):
         admin_markup = types.InlineKeyboardMarkup(row_width=2)
         admin_markup.add(
             types.InlineKeyboardButton("✅ Approve & Post", callback_data=f"adm_app_{submission_id}"),
-            types.InlineKeyboardButton("❌ Reject", callback_data=f"adm_rej_{submission_id}")
+            types.InlineKeyboardButton("❌ Reject", callback_data=f"adm_rej_{submission_id}"),
         )
 
         safe_body = html.escape(confession_body)
-        admin_card = f"<b>Pending Confession</b>\n\n{safe_body}\n\n{cat_hashtags}"
+        safe_tags = html.escape(cat_hashtags)
+        admin_card = f"<b>Pending Confession</b>\n\n{safe_body}\n\n{safe_tags}"
         bot.send_message(ADMIN_GROUP_ID, admin_card, reply_markup=admin_markup, parse_mode="HTML")
 
         try:
@@ -1255,11 +1607,12 @@ def handle_callbacks(call):
         except Exception:
             pass
 
-        rate_limit_cache[uid] = time.time()
-        user["state"] = "IDLE"
-        user["categories"] = []
-        user["text"] = ""
-        bot.send_message(chat_id, "✅ Your confession has been submitted and is pending review.", reply_markup=main_menu_keyboard(), parse_mode="HTML")
+        bot.send_message(
+            chat_id,
+            "✅ Your confession has been submitted and is pending review.",
+            reply_markup=main_menu_keyboard(),
+            parse_mode="HTML",
+        )
 
     elif data.startswith("adm_rej_"):
         if not is_admin_user(actor_id):
@@ -1270,7 +1623,12 @@ def handle_callbacks(call):
             bot.answer_callback_query(call.id, "Invalid submission ID.", show_alert=True)
             return
         delete_pending_confession(submission_id)
-        bot.edit_message_text("❌ <b>Submission Rejected.</b>", chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="HTML")
+        bot.edit_message_text(
+            "❌ <b>Submission Rejected.</b>",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+        )
         bot.answer_callback_query(call.id, "Rejected.")
 
     elif data.startswith("adm_app_"):
@@ -1289,13 +1647,17 @@ def handle_callbacks(call):
             target_uid = pending["author_id"]
         else:
             target_uid = ""
-            raw = call.message.text or ""
-            parts = raw.split("\n\n")
-            if len(parts) >= 3:
-                body = "\n\n".join(parts[1:-1])
-                hashtags = parts[-1]
+            raw = (call.message.text or "").strip()
+            lines = raw.splitlines()
+            if lines and lines[0].strip() == "Pending Confession":
+                lines = lines[1:]
+            cleaned = "\n".join(lines).strip()
+            if "\n\n" in cleaned:
+                body_part, tags_part = cleaned.rsplit("\n\n", 1)
+                body = body_part.strip()
+                hashtags = tags_part.strip() or "#other"
             else:
-                body = raw
+                body = cleaned
                 hashtags = "#other"
 
         try:
@@ -1306,12 +1668,14 @@ def handle_callbacks(call):
             return
 
         safe_body = html.escape(body)
-        channel_post = f"<b>Confession #{current_num}</b>\n\n{safe_body}\n\n{hashtags}"
+        safe_tags = html.escape(hashtags)
+        channel_post = f"<b>Confession #{current_num}</b>\n\n{safe_body}\n\n{safe_tags}"
 
         channel_msg = bot.send_message(
-            CHANNEL_ID, channel_post,
+            CHANNEL_ID,
+            channel_post,
             reply_markup=channel_comment_button(current_num, 0),
-            parse_mode="HTML"
+            parse_mode="HTML",
         )
 
         try:
@@ -1324,15 +1688,17 @@ def handle_callbacks(call):
             try:
                 bot.send_message(
                     int(target_uid),
-                    f"🎉 <b>Your confession has been approved and published!</b>\n\nIt is now live as <b>Confession #{current_num}</b> on {CHANNEL_ID}.",
-                    parse_mode="HTML"
+                    f"🎉 <b>Your confession has been approved and published!</b>\n\nIt is now live as <b>Confession #{current_num}</b> on {html.escape(CHANNEL_ID)}.",
+                    parse_mode="HTML",
                 )
             except Exception:
                 pass
 
         bot.edit_message_text(
-            f"✅ <b>Published as Confession #{current_num}</b>\n\n{safe_body}\n\n{hashtags}",
-            chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="HTML"
+            f"✅ <b>Published as Confession #{current_num}</b>\n\n{safe_body}\n\n{safe_tags}",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
         )
         bot.answer_callback_query(call.id, f"Published as #{current_num}")
 
@@ -1358,7 +1724,7 @@ def handle_callbacks(call):
                     if uid_str in disliked_by:
                         disliked_by.remove(uid_str)
                     liked_by.append(uid_str)
-                    bot.answer_callback_query(call.id, "Liked! 👍🏼")
+                    bot.answer_callback_query(call.id, "Liked! 👍")
             else:
                 if uid_str in disliked_by:
                     disliked_by.remove(uid_str)
@@ -1367,14 +1733,15 @@ def handle_callbacks(call):
                     if uid_str in liked_by:
                         liked_by.remove(uid_str)
                     disliked_by.append(uid_str)
-                    bot.answer_callback_query(call.id, "Disliked! 👎🏼")
+                    bot.answer_callback_query(call.id, "Disliked! 👎")
 
             update_comment_votes(comment_id, liked_by, disliked_by, comment_author_id)
 
             try:
                 bot.edit_message_reply_markup(
-                    chat_id=chat_id, message_id=call.message.message_id,
-                    reply_markup=comment_action_markup(c_num, comment_id, len(liked_by), len(disliked_by))
+                    chat_id=chat_id,
+                    message_id=call.message.message_id,
+                    reply_markup=comment_action_markup(c_num, comment_id, len(liked_by), len(disliked_by)),
                 )
             except Exception:
                 pass
@@ -1387,22 +1754,25 @@ def handle_callbacks(call):
             bot.answer_callback_query(call.id, "Invalid reply target.", show_alert=True)
             return
 
-        user["state"] = "WAITING_COMMENT"
-        user["target_confession"] = str(c_num)
-        user["reply_to_idx"] = comment_id
+        with state_lock:
+            user["state"] = "WAITING_COMMENT"
+            user["target_confession"] = str(c_num)
+            user["reply_to_idx"] = comment_id
 
         ref_c = get_comment_by_id(comment_id)
         preview_ref = ""
         if ref_c:
             snippet = ref_c.get("c_text", "Media")
-            preview_ref = f"to: <i>\"{html.escape(str(snippet)[:35])}\"</i>"
+            preview_ref = f'to: <i>"{html.escape(str(snippet)[:35])}"</i>'
 
         bot.send_message(
             chat_id,
-            f"✍ <b>Replying {preview_ref}:</b>\n\nSend your text, sticker, or GIF reply:",
-            reply_markup=cancel_reply_keyboard(), parse_mode="HTML"
+            f"✍️ <b>Replying {preview_ref}:</b>\n\nSend your text, sticker, or GIF reply:",
+            reply_markup=cancel_reply_keyboard(),
+            parse_mode="HTML",
         )
         bot.answer_callback_query(call.id)
+
 
 # --- CLEAN STARTUP & RECOVERY ---
 print("BDU Confession Bot Engine starting...", flush=True)
