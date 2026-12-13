@@ -958,7 +958,7 @@ def handle_start(message):
             show_confession_hub(message.chat.id, c_num)
             return
 
-    if len(parts) > 1 and parts[1].startswith("user_"):
+        if len(parts) > 1 and parts[1].startswith("user_"):
         target_uid = parts[1].removeprefix("user_").strip()
         if not target_uid or not target_uid.isdigit():
             bot.send_message(message.chat.id, "⚠️ Invalid profile link.", parse_mode="HTML")
@@ -968,13 +968,10 @@ def handle_start(message):
         bio = (target_profile.get("bio") or "").strip() or "No bio set"
         aura = int(target_profile.get("aura") or 0)
         badge = get_aura_badge(aura)
-        confessions_count, comments_count = get_user_activity_counts(target_uid)
         public_profile_text = (
             f"🎭 <b>{html.escape(name)}</b>  •  <i>{html.escape(badge)}</i>\n"
             "──────────────────────\n"
             f"⚡ <b>Aura:</b> <code>{aura}</code>\n"
-            f"📝 <b>Confessions:</b> <code>{confessions_count}</code>  |  "
-            f"💬 <b>Comments:</b> <code>{comments_count}</code>\n"
             f'💭 <i>"{html.escape(bio)}"</i>\n'
             "──────────────────────\n"
             "🔒 <i>Anonymous community profile</i>"
