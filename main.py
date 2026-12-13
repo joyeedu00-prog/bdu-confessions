@@ -8,24 +8,33 @@ from threading import Thread
 from flask import Flask
 import telebot
 from telebot import types
-import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
 
 # ---------------- CONFIGURATION ----------------
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8709978309:AAFtKXysfYUT5JNI7Swi0l3ChZVFTcEIfmQ")
-ADMIN_GROUP_ID = int(os.environ.get("ADMIN_GROUP_ID", "-1004308348205"))
-CHANNEL_ID = os.environ.get("CHANNEL_ID", "@bduconfession00")
-BOT_USERNAME = os.environ.get("BOT_USERNAME", "bdu_new_confessions_bot")
-DATABASE_URL = os.environ.get("DATABASE_URL", "")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+ADMIN_GROUP_ID = int(os.environ.get("ADMIN_GROUP_ID", "").strip())
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "").strip()
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip().lstrip("@")
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 COMMENTS_PER_PAGE = 10
 # ------------------------------------------------
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is missing!")
 
+if not ADMIN_GROUP_ID:
+    raise RuntimeError("ADMIN_GROUP_ID environment variable is missing!")
+
+if not CHANNEL_ID:
+    raise RuntimeError("CHANNEL_ID environment variable is missing!")
+
+if not BOT_USERNAME:
+    raise RuntimeError("BOT_USERNAME environment variable is missing!")
+
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL environment variable is missing!")
+
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
@@ -439,6 +448,35 @@ ALL_CATEGORIES = [
     "Sexual", "General", "Information", "Other"
 ]
 
+# ---------- SAFE PARSING HELPERS ----------
+def parse_int_or_none(value):
+    if value is None:
+        return None
+    s = str(value).strip()
+    if s.isdigit():
+        return int(s)
+    return None
+
+def parse_cpage_data(data):
+    parts = data.split("_", 2)
+    if len(parts) != 3:
+        return None, None
+    c_num = parts[1].strip()
+    page = parse_int_or_none(parts[2])
+    if not c_num or page is None or page < 0:
+        return None, None
+    return c_num, page
+
+def parse_vote_or_reply_data(data):
+    parts = data.split("_", 2)
+    if len(parts) != 3:
+        return None, None, None
+    action, c_num, comment_id_str = parts[0].strip(), parts[1].strip(), parts[2].strip()
+    comment_id = parse_int_or_none(comment_id_str)
+    if not action or not c_num or comment_id is None or comment_id <= 0:
+        return None, None, None
+    return action, c_num, comment_id
+
 # ---------- KEYBOARDS ----------
 def main_menu_keyboard():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
@@ -525,6 +563,8 @@ def comment_action_markup(c_num, comment_id, likes, dislikes):
     return markup
 
 def is_admin_user(user_id):
+    if not user_id:
+        return False
     try:
         member = bot.get_chat_member(ADMIN_GROUP_ID, int(user_id))
         return member.status in ["creator", "administrator"]
@@ -1039,9 +1079,10 @@ def handle_incoming_messages(message):
 # ---------- INLINE CALLBACK HANDLERS ----------
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
-    uid = call.from_user.id if call.from_user else call.message.chat.id
+    actor_id = call.from_user.id if call.from_user else None
+    uid = actor_id if actor_id is not None else call.message.chat.id
     chat_id = call.message.chat.id
-    data = call.data
+    data = call.data or ""
     user = users_data.setdefault(uid, {
         "state": "IDLE", "text": "", "categories": [],
         "target_confession": None, "reply_to_idx": None, "support_ticket": None
@@ -1061,18 +1102,18 @@ def handle_callbacks(call):
         bot.answer_callback_query(call.id)
 
     elif data.startswith("tkt_reply_"):
-        if not is_admin_user(call.from_user.id):
+        if not is_admin_user(actor_id):
             bot.answer_callback_query(call.id, "Only admins can reply to tickets.", show_alert=True)
             return
 
-        ticket_id = data.replace("tkt_reply_", "")
+        ticket_id = data.replace("tkt_reply_", "", 1).strip()
         ticket = get_ticket(ticket_id)
         if not ticket:
             bot.answer_callback_query(call.id, "Ticket not found.", show_alert=True)
             return
 
         active_admin = ticket.get("active_admin_id")
-        if active_admin and str(active_admin) != str(call.from_user.id):
+        if active_admin and str(active_admin) != str(actor_id):
             bot.answer_callback_query(
                 call.id,
                 f"Admin {active_admin} is already replying to {ticket_id}.",
@@ -1080,11 +1121,12 @@ def handle_callbacks(call):
             )
             return
 
-        set_ticket_active_admin(ticket_id, call.from_user.id)
-        admin_reply_sessions[call.from_user.id] = ticket_id
+        set_ticket_active_admin(ticket_id, actor_id)
+        admin_reply_sessions[actor_id] = ticket_id
+        admin_name = call.from_user.first_name if call.from_user and call.from_user.first_name else "Admin"
         bot.send_message(
             ADMIN_GROUP_ID,
-            f"✍️ Admin <b>{html.escape(call.from_user.first_name or 'Admin')}</b> is now replying to <code>{html.escape(ticket_id)}</code>.\n"
+            f"✍️ Admin <b>{html.escape(admin_name)}</b> is now replying to <code>{html.escape(ticket_id)}</code>.\n"
             "Send a text or photo message (or reply directly to the ticket card), or use /cancel_reply to finish.",
             parse_mode="HTML"
         )
@@ -1113,12 +1155,15 @@ def handle_callbacks(call):
         bot.answer_callback_query(call.id)
 
     elif data.startswith("hub_add_"):
-        c_num = data.replace("hub_add_", "")
+        c_num = data.replace("hub_add_", "", 1).strip()
+        if not c_num:
+            bot.answer_callback_query(call.id, "Invalid confession ID.", show_alert=True)
+            return
         user["state"] = "WAITING_COMMENT"
         user["target_confession"] = str(c_num)
         user["reply_to_idx"] = None
         prompt_msg = (
-            f"✍️ <b>Add Your Anonymous Comment for Confession #{c_num}</b>\n\n"
+            f"✍️ <b>Add Your Anonymous Comment for Confession #{html.escape(c_num)}</b>\n\n"
             "You can send your comment as:\n"
             "• 📝 <b>Text message</b>\n"
             "• 🎭 <b>Sticker</b>\n"
@@ -1129,13 +1174,19 @@ def handle_callbacks(call):
         bot.answer_callback_query(call.id)
 
     elif data.startswith("hub_browse_"):
-        c_num = data.replace("hub_browse_", "")
+        c_num = data.replace("hub_browse_", "", 1).strip()
+        if not c_num:
+            bot.answer_callback_query(call.id, "Invalid confession ID.", show_alert=True)
+            return
         display_browse_comments(chat_id, c_num, page=0)
         bot.answer_callback_query(call.id)
 
     elif data.startswith("cpage_"):
-        _, c_num, page_str = data.split("_", 2)
-        display_browse_comments(chat_id, c_num, page=int(page_str))
+        c_num, page_num = parse_cpage_data(data)
+        if c_num is None or page_num is None:
+            bot.answer_callback_query(call.id, "Invalid page request.", show_alert=True)
+            return
+        display_browse_comments(chat_id, c_num, page=page_num)
         bot.answer_callback_query(call.id)
 
     elif data == "btn_edit":
@@ -1165,7 +1216,10 @@ def handle_callbacks(call):
         )
 
     elif data.startswith("toggle_"):
-        cat = data.replace("toggle_", "")
+        cat = data.replace("toggle_", "", 1)
+        if cat not in ALL_CATEGORIES:
+            bot.answer_callback_query(call.id, "Unknown category.", show_alert=True)
+            return
         current_cats = user.get("categories", [])
         if cat in current_cats:
             current_cats.remove(cat)
@@ -1208,12 +1262,25 @@ def handle_callbacks(call):
         bot.send_message(chat_id, "✅ Your confession has been submitted and is pending review.", reply_markup=main_menu_keyboard(), parse_mode="HTML")
 
     elif data.startswith("adm_rej_"):
-        submission_id = data.replace("adm_rej_", "")
+        if not is_admin_user(actor_id):
+            bot.answer_callback_query(call.id, "Only admins can reject confessions.", show_alert=True)
+            return
+        submission_id = data.replace("adm_rej_", "", 1).strip()
+        if not submission_id:
+            bot.answer_callback_query(call.id, "Invalid submission ID.", show_alert=True)
+            return
         delete_pending_confession(submission_id)
         bot.edit_message_text("❌ <b>Submission Rejected.</b>", chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="HTML")
+        bot.answer_callback_query(call.id, "Rejected.")
 
     elif data.startswith("adm_app_"):
-        submission_id = data.replace("adm_app_", "")
+        if not is_admin_user(actor_id):
+            bot.answer_callback_query(call.id, "Only admins can approve confessions.", show_alert=True)
+            return
+        submission_id = data.replace("adm_app_", "", 1).strip()
+        if not submission_id:
+            bot.answer_callback_query(call.id, "Invalid submission ID.", show_alert=True)
+            return
         pending = get_pending_confession(submission_id)
 
         if pending:
@@ -1253,7 +1320,7 @@ def handle_callbacks(call):
         except Exception as e:
             print(f"[Error] Post published as #{current_num} but post metadata/cleanup failed: {e}", flush=True)
 
-        if target_uid:
+        if target_uid and str(target_uid).isdigit():
             try:
                 bot.send_message(
                     int(target_uid),
@@ -1267,10 +1334,14 @@ def handle_callbacks(call):
             f"✅ <b>Published as Confession #{current_num}</b>\n\n{safe_body}\n\n{hashtags}",
             chat_id=call.message.chat.id, message_id=call.message.message_id, parse_mode="HTML"
         )
+        bot.answer_callback_query(call.id, f"Published as #{current_num}")
 
     elif data.startswith("like_") or data.startswith("dislike_"):
-        action, c_num, comment_id_str = data.split("_", 2)
-        comment_id = int(comment_id_str)
+        action, c_num, comment_id = parse_vote_or_reply_data(data)
+        if action not in ("like", "dislike") or c_num is None or comment_id is None:
+            bot.answer_callback_query(call.id, "Invalid vote action.", show_alert=True)
+            return
+
         target_c = get_comment_by_id(comment_id)
 
         if target_c and str(target_c.get("confession_num")) == str(c_num):
@@ -1311,8 +1382,11 @@ def handle_callbacks(call):
             bot.answer_callback_query(call.id, "Comment no longer exists.", show_alert=True)
 
     elif data.startswith("rep_"):
-        _, c_num, comment_id_str = data.split("_", 2)
-        comment_id = int(comment_id_str)
+        _, c_num, comment_id = parse_vote_or_reply_data(data)
+        if c_num is None or comment_id is None:
+            bot.answer_callback_query(call.id, "Invalid reply target.", show_alert=True)
+            return
+
         user["state"] = "WAITING_COMMENT"
         user["target_confession"] = str(c_num)
         user["reply_to_idx"] = comment_id
