@@ -452,34 +452,35 @@ def update_comment_votes(comment_db_id, liked_by, disliked_by, comment_author_id
 def get_user_profile(uid):
     s_uid = str(uid).strip()
     with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT * FROM confession_users WHERE user_id = %s;",
-                (s_uid,),
-            )
-            row = cur.fetchone()
-            if not row:
+        with conn:
+            with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    INSERT INTO confession_users (user_id, nickname, bio, aura)
-                    VALUES (%s, NULL, 'No bio set', 0)
-                    ON CONFLICT (user_id) DO NOTHING
-                    RETURNING *;
-                    """,
+                    "SELECT * FROM confession_users WHERE user_id = %s;",
                     (s_uid,),
                 )
                 row = cur.fetchone()
                 if not row:
                     cur.execute(
-                        "SELECT * FROM confession_users WHERE user_id = %s;",
+                        """
+                        INSERT INTO confession_users (user_id, nickname, bio, aura)
+                        VALUES (%s, NULL, 'No bio set', 0)
+                        ON CONFLICT (user_id) DO NOTHING
+                        RETURNING *;
+                        """,
                         (s_uid,),
                     )
                     row = cur.fetchone()
-            return (
-                dict(row)
-                if row
-                else {"user_id": s_uid, "nickname": None, "bio": "No bio set", "aura": 0}
-            )
+                    if not row:
+                        cur.execute(
+                            "SELECT * FROM confession_users WHERE user_id = %s;",
+                            (s_uid,),
+                        )
+                        row = cur.fetchone()
+                return (
+                    dict(row)
+                    if row
+                    else {"user_id": s_uid, "nickname": None, "bio": "No bio set", "aura": 0}
+                )
 
 
 def update_user_profile(uid, nickname=None, bio=None):
@@ -524,18 +525,19 @@ def get_user_activity_counts(uid):
     if not s_uid:
         return 0, 0
     with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT COUNT(*) AS total FROM confession_posts WHERE author_id = %s;",
-                (s_uid,),
-            )
-            confessions_count = int((cur.fetchone() or {}).get("total") or 0)
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) AS total FROM confession_posts WHERE author_id = %s;",
+                    (s_uid,),
+                )
+                confessions_count = int((cur.fetchone() or {}).get("total") or 0)
 
-            cur.execute(
-                "SELECT COUNT(*) AS total FROM confession_comments WHERE sender_id = %s;",
-                (s_uid,),
-            )
-            comments_count = int((cur.fetchone() or {}).get("total") or 0)
+                cur.execute(
+                    "SELECT COUNT(*) AS total FROM confession_comments WHERE sender_id = %s;",
+                    (s_uid,),
+                )
+                comments_count = int((cur.fetchone() or {}).get("total") or 0)
     return confessions_count, comments_count
 
 
@@ -1806,6 +1808,3 @@ else:
         except Exception as e:
             print(f"[Polling Error] Bot stopped and will restart in 5s: {e}", flush=True)
             time.sleep(5)
-
-
-<FollowUp label="Want me to add automatic reconnect/retry to get_db() for Neon disconnects too?" query="Add automatic reconnect and retry handling for closed Neon database connections in get_db() in main.py."/>
