@@ -4,9 +4,9 @@ import html
 import time
 import uuid
 import atexit
-from threading import Lock, Thread
+from threading import Lock
 from contextlib import contextmanager
-from flask import Flask
+from flask import Flask, request
 import telebot
 from telebot import types
 from psycopg2.extras import RealDictCursor
@@ -18,11 +18,14 @@ ADMIN_GROUP_ID_RAW = os.environ.get("ADMIN_GROUP_ID", "").strip()
 CHANNEL_ID = os.environ.get("CHANNEL_ID", "").strip()
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip().lstrip("@")
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+WEBHOOK_BASE_URL = os.environ.get("WEBHOOK_BASE_URL", "").strip().rstrip("/")
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+WEBHOOK_PATH = "/webhook"
 COMMENTS_PER_PAGE = 10
 MAX_COMMENT_LENGTH = 1000
 COMMENT_COOLDOWN_SECONDS = 5
 CONFESSION_COOLDOWN_SECONDS = 20
-DEFAULT_NEXT_CONFESSION_NUM = 231
+DEFAULT_NEXT_CONFESSION_NUM = 232
 # ------------------------------------------------
 
 if not BOT_TOKEN:
@@ -48,7 +51,7 @@ if not DATABASE_URL:
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
-# --- MINI WEB SERVER (Keeps Render Free Tier Awake) ---
+# --- WEB SERVER (Health Check + Telegram Webhook) ---
 web_app = Flask("")
 
 
@@ -57,18 +60,19 @@ def health_check():
     return "BDU Confessions Engine 24/7 is Live & Healthy!", 200
 
 
-def run_web():
-    port = int(os.environ.get("PORT", 8080))
-    web_app.run(host="0.0.0.0", port=port, threaded=True)
+@web_app.route(WEBHOOK_PATH, methods=["POST"])
+def telegram_webhook():
+    if WEBHOOK_SECRET:
+        secret_hdr = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if secret_hdr != WEBHOOK_SECRET:
+            return "Forbidden", 403
 
+    raw_json = request.get_data(as_text=True)
+    update = telebot.types.Update.de_json(raw_json)
+    if update:
+        bot.process_new_updates([update])
+    return "OK", 200
 
-def keep_alive():
-    server_thread = Thread(target=run_web)
-    server_thread.daemon = True
-    server_thread.start()
-
-
-keep_alive()
 
 # --- POSTGRESQL CONNECTION POOL & HELPERS ---
 db_pool = None
@@ -1773,16 +1777,35 @@ def handle_callbacks(call):
 
 # --- CLEAN STARTUP & RECOVERY ---
 print("BDU Confession Bot Engine starting...", flush=True)
-try:
-    bot.remove_webhook()
-except Exception as e:
-    print(f"Webhook clearance notice: {e}", flush=True)
 
-time.sleep(3)
-
-while True:
+if WEBHOOK_BASE_URL:
+    full_webhook_url = f"{WEBHOOK_BASE_URL}{WEBHOOK_PATH}"
     try:
-        bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=25)
+        bot.remove_webhook()
+        time.sleep(1)
+        set_kwargs = {"url": full_webhook_url}
+        if WEBHOOK_SECRET:
+            set_kwargs["secret_token"] = WEBHOOK_SECRET
+        bot.set_webhook(**set_kwargs)
+        print(f"[Webhook] Active at {full_webhook_url}", flush=True)
     except Exception as e:
-        print(f"[Polling Error] Bot stopped and will restart in 5s: {e}", flush=True)
-        time.sleep(5)
+        print(f"[Webhook Error] Failed to set webhook: {e}", flush=True)
+
+    port = int(os.environ.get("PORT", 8080))
+    web_app.run(host="0.0.0.0", port=port, threaded=True)
+else:
+    try:
+        bot.remove_webhook()
+    except Exception as e:
+        print(f"Webhook clearance notice: {e}", flush=True)
+
+    time.sleep(3)
+    while True:
+        try:
+            bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=25)
+        except Exception as e:
+            print(f"[Polling Error] Bot stopped and will restart in 5s: {e}", flush=True)
+            time.sleep(5)
+```[cite: 2]
+
+<FollowUp label="Want me to add automatic reconnect/retry to get_db() for Neon disconnects too?" query="Add automatic reconnect and retry handling for closed Neon database connections in get_db() in main.py."/>
