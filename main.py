@@ -4,9 +4,10 @@ import html
 import time
 import uuid
 import atexit
-from threading import Lock
+from threading import Lock, Thread
 from contextlib import contextmanager
 from flask import Flask, request
+import psycopg2
 import telebot
 from telebot import types
 from psycopg2.extras import RealDictCursor
@@ -70,7 +71,7 @@ def telegram_webhook():
     raw_json = request.get_data(as_text=True)
     update = telebot.types.Update.de_json(raw_json)
     if update:
-        bot.process_new_updates([update])
+        Thread(target=bot.process_new_updates, args=([update],), daemon=True).start()
     return "OK", 200
 
 
@@ -108,18 +109,97 @@ def close_pool():
 atexit.register(close_pool)
 
 
+def _is_conn_usable(conn):
+    if conn is None or getattr(conn, "closed", 1) != 0:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1;")
+        return True
+    except Exception:
+        return False
+
+
+def _replace_pool_conn(bad_conn):
+    global db_pool
+    if bad_conn is not None and db_pool is not None:
+        try:
+            db_pool.putconn(bad_conn, close=True)
+        except Exception:
+            try:
+                bad_conn.close()
+            except Exception:
+                pass
+
+    with pool_lock:
+        if db_pool is None:
+            init_pool()
+            return
+        try:
+            fresh = db_pool.getconn()
+            if _is_conn_usable(fresh):
+                db_pool.putconn(fresh)
+                return
+            db_pool.putconn(fresh, close=True)
+        except Exception:
+            pass
+
+        try:
+            db_pool.closeall()
+        except Exception:
+            pass
+        db_pool = None
+        init_pool()
+
+
 @contextmanager
 def get_db():
     if db_pool is None:
         init_pool()
-    conn = db_pool.getconn()
-    try:
-        yield conn
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        db_pool.putconn(conn)
+
+    conn = None
+    last_exc = None
+
+    for attempt in range(2):
+        try:
+            conn = db_pool.getconn()
+            if not _is_conn_usable(conn):
+                _replace_pool_conn(conn)
+                conn = db_pool.getconn()
+
+            yield conn
+            return
+        except psycopg2.OperationalError as exc:
+            last_exc = exc
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                _replace_pool_conn(conn)
+                conn = None
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+            raise
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    db_pool.putconn(conn)
+                except Exception:
+                    pass
+                conn = None
+            raise
+        finally:
+            if conn is not None and db_pool is not None and last_exc is None:
+                try:
+                    db_pool.putconn(conn)
+                except Exception:
+                    pass
 
 
 def init_db():
@@ -525,19 +605,18 @@ def get_user_activity_counts(uid):
     if not s_uid:
         return 0, 0
     with get_db() as conn:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT COUNT(*) AS total FROM confession_posts WHERE author_id = %s;",
-                    (s_uid,),
-                )
-                confessions_count = int((cur.fetchone() or {}).get("total") or 0)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS total FROM confession_posts WHERE author_id = %s;",
+                (s_uid,),
+            )
+            confessions_count = int((cur.fetchone() or {}).get("total") or 0)
 
-                cur.execute(
-                    "SELECT COUNT(*) AS total FROM confession_comments WHERE sender_id = %s;",
-                    (s_uid,),
-                )
-                comments_count = int((cur.fetchone() or {}).get("total") or 0)
+            cur.execute(
+                "SELECT COUNT(*) AS total FROM confession_comments WHERE sender_id = %s;",
+                (s_uid,),
+            )
+            comments_count = int((cur.fetchone() or {}).get("total") or 0)
     return confessions_count, comments_count
 
 
@@ -805,6 +884,7 @@ def update_channel_comment_count(c_num):
 
 # ---------- CONFESSION LANDING HUB & COMMENT BROWSING ----------
 def show_confession_hub(chat_id, c_num):
+    print(f"[HUB_DEBUG] chat={chat_id} c_num={c_num}", flush=True)
     post_info = get_post_info(c_num)
     original_text = post_info.get("text", "")
     original_tags = post_info.get("tags", "")
@@ -951,10 +1031,11 @@ def handle_start(message):
     user = ensure_user_state(uid)
 
     raw_text = message.text or ""
-    parts = raw_text.strip().split()
+    print(f"[START_DEBUG] uid={uid} chat={message.chat.id} text={raw_text!r}", flush=True)
+    parts = raw_text.strip().split(maxsplit=1)
 
-    if len(parts) > 1 and parts[1].startswith("comm_"):
-        c_num_str = parts[1].removeprefix("comm_").strip()
+    if len(parts) > 1 and parts[1].strip().lower().startswith("comm_"):
+        c_num_str = parts[1].strip()[5:].strip()
         if c_num_str.isdigit():
             c_num = int(c_num_str)
             with state_lock:
@@ -964,8 +1045,8 @@ def handle_start(message):
             show_confession_hub(message.chat.id, c_num)
             return
 
-    if len(parts) > 1 and parts[1].startswith("user_"):
-        target_uid = parts[1].removeprefix("user_").strip()
+    if len(parts) > 1 and parts[1].strip().lower().startswith("user_"):
+        target_uid = parts[1].strip()[5:].strip()
         if not target_uid or not target_uid.isdigit():
             bot.send_message(message.chat.id, "⚠️ Invalid profile link.", parse_mode="HTML")
             return
