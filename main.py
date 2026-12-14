@@ -1806,6 +1806,6 @@ else:
         except Exception as e:
             print(f"[Polling Error] Bot stopped and will restart in 5s: {e}", flush=True)
             time.sleep(5)
-```[cite: 2]
+
 
 <FollowUp label="Want me to add automatic reconnect/retry to get_db() for Neon disconnects too?" query="Add automatic reconnect and retry handling for closed Neon database connections in get_db() in main.py."/>
