@@ -1383,7 +1383,7 @@ def handle_incoming_messages(message):
         if len(raw_text) < 10:
             bot.send_message(message.chat.id, "⚠️ Your confession is too short. Please provide at least 10 characters.", parse_mode="HTML")
             return
-        if len(raw_text) > 1500:
+        if len(raw_text) > 3500:
             bot.send_message(message.chat.id, "⚠️ Your confession exceeds the 1,500 character limit.", parse_mode="HTML")
             return
 
